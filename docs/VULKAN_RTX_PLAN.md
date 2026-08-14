@@ -43,9 +43,12 @@ Each RTX presentation executes these ordered stages:
    antilag to the direct, indirect, reflection, and visible-emissive histories.
 5. PBR composition applies diffuse irradiance to albedo once and adds
    demodulated specular/emissive response. TAAU is followed by Q2RTX's
-   log-luminance histogram and Reinhard auto-exposure, then depth-aware bitmap
-   sprites, additive effects, the companion weapon, HUD, flavour text, and
-   transition text are composited.
+   centre-weighted 128-bin log-luminance histogram and GPU tone-curve stage.
+   The pinned defaults use the 70th--90th luminance percentiles, asymmetric
+   2x/1x eye adaptation, a seven-stop noise-aware curve, and an equal blend
+   with Reinhard auto-exposure. Depth-aware bitmap sprites, additive effects,
+   and the companion weapon are then tone mapped with the world; HUD, flavour
+   text, and transition text remain display-space overlays.
 
 Camera cuts, output resizes, level/material changes, incompatible geometry,
 or internal-resolution changes invalidate temporal history. Timestamp-query

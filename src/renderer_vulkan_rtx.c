@@ -21,7 +21,7 @@
 enum {
     RENDERER_VULKAN_RTX_SHADER_COUNT = 6,
     RENDERER_VULKAN_RTX_RAYGEN_COUNT = 3,
-    RENDERER_VULKAN_RTX_COMPUTE_PIPELINE_COUNT = 4,
+    RENDERER_VULKAN_RTX_COMPUTE_PIPELINE_COUNT = 6,
     RENDERER_VULKAN_RTX_DESCRIPTOR_ACCELERATION_STRUCTURE = 0,
     RENDERER_VULKAN_RTX_DESCRIPTOR_OUTPUT = 1,
     RENDERER_VULKAN_RTX_DESCRIPTOR_VERTICES = 2,
@@ -36,6 +36,7 @@ enum {
     RENDERER_VULKAN_RTX_DESCRIPTOR_VIEW_WEAPON_TRIANGLES = 11,
     RENDERER_VULKAN_RTX_DESCRIPTOR_VIEW_WEAPON_ATLAS = 12,
     RENDERER_VULKAN_RTX_DESCRIPTOR_WORLD_VECTOR_ATLAS = 13,
+    RENDERER_VULKAN_RTX_DESCRIPTOR_TONE_MAPPING = 14,
     RENDERER_VULKAN_RTX_DESCRIPTOR_EMISSIVE_TRIANGLES = 15,
     RENDERER_VULKAN_RTX_DESCRIPTOR_MATERIAL_FACTORS = 16,
     RENDERER_VULKAN_RTX_DESCRIPTOR_FRAME_STATE = 17,
@@ -45,12 +46,17 @@ enum {
     RENDERER_VULKAN_RTX_DESCRIPTOR_BLUE_NOISE = 36,
     RENDERER_VULKAN_RTX_DESCRIPTOR_SKY = 37,
     RENDERER_VULKAN_RTX_DESCRIPTOR_COUNT = 38,
-    RENDERER_VULKAN_RTX_DIAGNOSTIC_COUNTER_COUNT = 8,
     RENDERER_VULKAN_RTX_HISTOGRAM_BIN_COUNT = 128,
-    RENDERER_VULKAN_RTX_DIAGNOSTIC_WORD_COUNT =
-        RENDERER_VULKAN_RTX_DIAGNOSTIC_COUNTER_COUNT +
-        RENDERER_VULKAN_RTX_HISTOGRAM_BIN_COUNT
+    RENDERER_VULKAN_RTX_DIAGNOSTIC_WORD_COUNT = 8
 };
+
+typedef struct {
+    uint32_t accumulator[RENDERER_VULKAN_RTX_HISTOGRAM_BIN_COUNT];
+    float curve[RENDERER_VULKAN_RTX_HISTOGRAM_BIN_COUNT];
+    float normalized[RENDERER_VULKAN_RTX_HISTOGRAM_BIN_COUNT];
+    float adapted_luminance;
+    float tonecurve;
+} RendererVulkanRtxToneMappingState;
 
 typedef struct {
     float origin[4];
@@ -91,6 +97,7 @@ struct RendererVulkanRtx {
     RendererVulkanBuffer frame_state;
     RendererVulkanBuffer readback;
     RendererVulkanBuffer diagnostics;
+    RendererVulkanBuffer tone_mapping;
     RendererVulkanBuffer emissive_triangles;
     RendererVulkanRtxTargets targets;
     VkStridedDeviceAddressRegionKHR raygen_regions[
@@ -104,9 +111,7 @@ struct RendererVulkanRtx {
     uint8_t measure_output;
     uint8_t history_valid;
     uint8_t previous_camera_valid;
-    float auto_exposure;
-    float adapted_luminance;
-    uint64_t last_exposure_counter;
+    uint64_t last_tone_mapping_counter;
     uint8_t timestamp_valid;
     uint8_t taa_read_index;
     uint32_t sample_sequence;
@@ -135,6 +140,28 @@ static const float renderer_vulkan_rtx_source_y_unit = 1.0f / 128.0f;
 static const float renderer_vulkan_rtx_source_angle_full_turn = 8192.0f;
 static const float renderer_vulkan_rtx_source_fullscreen_depth_scale =
     4.0f * (32767.0f / 65536.0f) * (85.0f / 256.0f) * (927.0f / 1024.0f);
+
+static void renderer_vulkan_rtx_tone_mapping_push_constants(
+    uint8_t reset_curve, float frame_time, float push[16])
+{
+    const float slope_blur_sigma = 12.0f;
+    float gaussian_sum = 0.0f;
+
+    memset(push, 0, sizeof(float) * 16u);
+    push[0] = reset_curve != 0u ? 1.0f : 0.0f;
+    push[1] = frame_time;
+    for (uint32_t index = 0u; index < 14u; ++index) {
+        float offset = (float)index;
+        float weight = expf(
+            -(offset * offset) /
+            (2.0f * slope_blur_sigma * slope_blur_sigma));
+
+        push[index + 2u] = weight;
+        gaussian_sum += weight * (index == 0u ? 1.0f : 2.0f);
+    }
+    for (uint32_t index = 0u; index < 14u; ++index)
+        push[index + 2u] /= gaussian_sum;
+}
 
 static void renderer_vulkan_rtx_set_error(char *error, size_t error_size,
                                           const char *message)
@@ -284,10 +311,8 @@ static int renderer_vulkan_rtx_create_descriptor_state(
     bindings[13].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
     bindings[13].descriptorCount = 1u;
     bindings[13].stageFlags = VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR;
-    /* Reserved storage-image binding retained to keep the material/object
-     * descriptor ABI stable while the former accumulation image is removed. */
-    bindings[14].binding = 14u;
-    bindings[14].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    bindings[14].binding = RENDERER_VULKAN_RTX_DESCRIPTOR_TONE_MAPPING;
+    bindings[14].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
     bindings[14].descriptorCount = 1u;
     bindings[14].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
     bindings[15].binding = RENDERER_VULKAN_RTX_DESCRIPTOR_EMISSIVE_TRIANGLES;
@@ -339,9 +364,9 @@ static int renderer_vulkan_rtx_create_descriptor_state(
     pool_sizes[0].type = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
     pool_sizes[0].descriptorCount = 1u;
     pool_sizes[1].type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-    pool_sizes[1].descriptorCount = 20u;
+    pool_sizes[1].descriptorCount = 19u;
     pool_sizes[2].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-    pool_sizes[2].descriptorCount = 8u;
+    pool_sizes[2].descriptorCount = 9u;
     pool_sizes[3].type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
     pool_sizes[3].descriptorCount = 9u;
     pool_info.maxSets = 1u;
@@ -445,7 +470,9 @@ static int renderer_vulkan_rtx_create_pipeline(
     groups[5].closestHitShader = 5u;
     push_constant.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
     push_constant.offset = 0u;
-    push_constant.size = sizeof(uint32_t) * 4u;
+    /* Atrous uses the first four words. Q2RTX's tone-curve stage uses the
+     * complete 16-float block for reset, frame time, and Gaussian weights. */
+    push_constant.size = sizeof(float) * 16u;
     layout_info.setLayoutCount = 1u;
     layout_info.pSetLayouts = &renderer->descriptor_set_layout;
     layout_info.pushConstantRangeCount = 1u;
@@ -474,7 +501,8 @@ static int renderer_vulkan_rtx_create_pipeline(
     {
         static const char *compute_names[
             RENDERER_VULKAN_RTX_COMPUTE_PIPELINE_COUNT] = {
-            "temporal.comp", "atrous.comp", "compose.comp", "composite.comp"
+            "temporal.comp", "atrous.comp", "compose.comp", "taau.comp",
+            "tone_mapping_curve.comp", "composite.comp"
         };
 
         for (uint32_t index = 0u;
@@ -653,9 +681,26 @@ RendererVulkanRtx *renderer_vulkan_rtx_create(
                 VK_BUFFER_USAGE_TRANSFER_DST_BIT,
             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
                 VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-            &renderer->diagnostics, error, error_size)) {
+            &renderer->diagnostics, error, error_size) ||
+        !renderer_vulkan_buffer_create(
+            &renderer->context, sizeof(RendererVulkanRtxToneMappingState),
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+            &renderer->tone_mapping, error, error_size)) {
         renderer_vulkan_rtx_destroy(renderer);
         return NULL;
+    }
+    {
+        RendererVulkanRtxToneMappingState initial_tone_mapping = {0};
+
+        if (!renderer_vulkan_buffer_write(
+                &renderer->context, &renderer->tone_mapping,
+                &initial_tone_mapping, sizeof(initial_tone_mapping),
+                error, error_size)) {
+            renderer_vulkan_rtx_destroy(renderer);
+            return NULL;
+        }
     }
     {
         VkQueryPoolCreateInfo query_info = {
@@ -702,6 +747,8 @@ void renderer_vulkan_rtx_destroy(RendererVulkanRtx *renderer)
         renderer_vulkan_buffer_destroy(&renderer->context, &renderer->frame_state);
         renderer_vulkan_buffer_destroy(&renderer->context, &renderer->readback);
         renderer_vulkan_buffer_destroy(&renderer->context, &renderer->diagnostics);
+        renderer_vulkan_buffer_destroy(&renderer->context,
+                                       &renderer->tone_mapping);
         renderer_vulkan_buffer_destroy(
             &renderer->context, &renderer->emissive_triangles);
         renderer_vulkan_rtx_targets_destroy(&renderer->context,
@@ -857,13 +904,13 @@ static void renderer_vulkan_rtx_update_descriptors(RendererVulkanRtx *renderer)
     VkDescriptorBufferInfo sprite_buffer_info = {0};
     VkDescriptorImageInfo sprite_image_info = {0};
     VkDescriptorBufferInfo diagnostics_buffer_info = {0};
+    VkDescriptorBufferInfo tone_mapping_buffer_info = {0};
     VkDescriptorBufferInfo view_weapon_buffer_info = {0};
     VkDescriptorImageInfo view_weapon_image_info = {0};
     VkDescriptorImageInfo world_vector_image_info = {0};
     VkDescriptorBufferInfo emissive_triangle_buffer_info = {0};
     VkDescriptorBufferInfo material_factor_buffer_info = {0};
     VkDescriptorBufferInfo frame_state_buffer_info = {0};
-    VkDescriptorImageInfo reserved_image_info = {0};
     VkDescriptorImageInfo target_image_infos[
         RENDERER_VULKAN_RTX_TARGET_COUNT] = {0};
     VkDescriptorImageInfo taa_image_infos[2] = {0};
@@ -980,14 +1027,14 @@ static void renderer_vulkan_rtx_update_descriptors(RendererVulkanRtx *renderer)
     writes[13].descriptorCount = 1u;
     writes[13].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
     writes[13].pImageInfo = &world_vector_image_info;
-    reserved_image_info.imageView = renderer->context.trace_output.view;
-    reserved_image_info.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+    tone_mapping_buffer_info.buffer = renderer->tone_mapping.handle;
+    tone_mapping_buffer_info.range = renderer->tone_mapping.size;
     writes[14].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
     writes[14].dstSet = renderer->descriptor_set;
-    writes[14].dstBinding = 14u;
+    writes[14].dstBinding = RENDERER_VULKAN_RTX_DESCRIPTOR_TONE_MAPPING;
     writes[14].descriptorCount = 1u;
-    writes[14].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-    writes[14].pImageInfo = &reserved_image_info;
+    writes[14].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    writes[14].pBufferInfo = &tone_mapping_buffer_info;
     emissive_triangle_buffer_info.buffer =
         renderer->emissive_triangles.handle;
     emissive_triangle_buffer_info.range =
@@ -1177,6 +1224,7 @@ static void renderer_vulkan_rtx_frame_state_build(
 
 static int renderer_vulkan_rtx_record_frame(
     RendererVulkanRtx *renderer, uint32_t swapchain_image_index,
+    float tone_mapping_frame_time,
     char *error, size_t error_size)
 {
     RendererVulkanContext *context = &renderer->context;
@@ -1198,7 +1246,12 @@ static int renderer_vulkan_rtx_record_frame(
     VkImageBlit blit = {0};
     VkImageMemoryBarrier target_barriers[
         RENDERER_VULKAN_RTX_TARGET_COUNT + 2u] = {0};
+    float tone_mapping_push[16];
     VkResult result;
+
+    renderer_vulkan_rtx_tone_mapping_push_constants(
+        renderer->history_valid == 0u, tone_mapping_frame_time,
+        tone_mapping_push);
 
     result = vkResetCommandBuffer(context->frame_command_buffer, 0u);
     if (result == VK_SUCCESS) {
@@ -1370,6 +1423,56 @@ static int renderer_vulkan_rtx_record_frame(
                       VK_PIPELINE_BIND_POINT_COMPUTE,
                       renderer->compute_pipelines[3]);
     vkCmdDispatch(context->frame_command_buffer,
+                  (context->swapchain_extent.width + 15u) / 16u,
+                  (context->swapchain_extent.height + 15u) / 16u, 1u);
+    {
+        VkBufferMemoryBarrier tone_mapping_barrier = {
+            VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER
+        };
+
+        tone_mapping_barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        tone_mapping_barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT |
+            VK_ACCESS_SHADER_WRITE_BIT;
+        tone_mapping_barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        tone_mapping_barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        tone_mapping_barrier.buffer = renderer->tone_mapping.handle;
+        tone_mapping_barrier.size = renderer->tone_mapping.size;
+        vkCmdPipelineBarrier(
+            context->frame_command_buffer,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0u,
+            0u, NULL, 1u, &tone_mapping_barrier,
+            RENDERER_VULKAN_RTX_TARGET_COUNT + 2u, target_barriers);
+    }
+    vkCmdBindPipeline(context->frame_command_buffer,
+                      VK_PIPELINE_BIND_POINT_COMPUTE,
+                      renderer->compute_pipelines[4]);
+    vkCmdPushConstants(context->frame_command_buffer,
+                       renderer->pipeline_layout,
+                       VK_SHADER_STAGE_COMPUTE_BIT, 0u,
+                       sizeof(tone_mapping_push), tone_mapping_push);
+    vkCmdDispatch(context->frame_command_buffer, 1u, 1u, 1u);
+    {
+        VkBufferMemoryBarrier tone_mapping_barrier = {
+            VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER
+        };
+
+        tone_mapping_barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        tone_mapping_barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        tone_mapping_barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        tone_mapping_barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        tone_mapping_barrier.buffer = renderer->tone_mapping.handle;
+        tone_mapping_barrier.size = renderer->tone_mapping.size;
+        vkCmdPipelineBarrier(
+            context->frame_command_buffer,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0u,
+            0u, NULL, 1u, &tone_mapping_barrier, 0u, NULL);
+    }
+    vkCmdBindPipeline(context->frame_command_buffer,
+                      VK_PIPELINE_BIND_POINT_COMPUTE,
+                      renderer->compute_pipelines[5]);
+    vkCmdDispatch(context->frame_command_buffer,
                   (context->swapchain_extent.width + 7u) / 8u,
                   (context->swapchain_extent.height + 7u) / 8u, 1u);
     vkCmdWriteTimestamp(context->frame_command_buffer,
@@ -1484,6 +1587,7 @@ int renderer_vulkan_rtx_present(RendererVulkanRtx *renderer,
     VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
     VkSubmitInfo submit_info = {VK_STRUCTURE_TYPE_SUBMIT_INFO};
     VkPresentInfoKHR present_info = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
+    float tone_mapping_frame_time;
     VkResult result;
 
     if (!renderer || !frame || !view || !renderer->resources_prepared) {
@@ -1654,75 +1758,6 @@ int renderer_vulkan_rtx_present(RendererVulkanRtx *renderer,
         &frame_state);
     frame_state.sprite_control[0] = renderer->sprites.record_count;
     frame_state.sprite_control[1] = renderer->view_weapon.triangle_count;
-    /* Q2RTX tone_mapping_curve.comp evaluates the average log luminance over
-     * the 70th--90th histogram percentiles, then adapts in log space. */
-    {
-        void *mapped = NULL;
-
-        if (vkMapMemory(context->device, renderer->diagnostics.memory, 0u,
-                        renderer->diagnostics.size, 0u,
-                        &mapped) == VK_SUCCESS && mapped) {
-            const uint32_t *histogram =
-                (const uint32_t *)mapped +
-                RENDERER_VULKAN_RTX_DIAGNOSTIC_COUNTER_COUNT;
-            uint64_t total = 0u;
-            uint64_t cumulative = 0u;
-            double log_sum = 0.0;
-            double selected_sum = 0.0;
-
-            for (uint32_t bin = 0u;
-                 bin < RENDERER_VULKAN_RTX_HISTOGRAM_BIN_COUNT; ++bin)
-                total += histogram[bin];
-            if (total > 0u) {
-                double lower = (double)total * 0.70;
-                double upper = (double)total * 0.90;
-
-                for (uint32_t bin = 0u;
-                     bin < RENDERER_VULKAN_RTX_HISTOGRAM_BIN_COUNT; ++bin) {
-                    uint64_t previous = cumulative;
-                    double bin_log_luminance = -24.0 +
-                        ((double)bin /
-                         (double)RENDERER_VULKAN_RTX_HISTOGRAM_BIN_COUNT) *
-                            32.0;
-
-                    cumulative += histogram[bin];
-                    if ((double)cumulative >= lower &&
-                        (double)previous <= upper) {
-                        log_sum += bin_log_luminance *
-                            (double)histogram[bin];
-                        selected_sum += (double)histogram[bin];
-                    }
-                }
-            }
-            vkUnmapMemory(context->device, renderer->diagnostics.memory);
-            if (selected_sum > 0.0) {
-                float target = exp2f((float)(log_sum / selected_sum));
-                uint64_t counter = SDL_GetPerformanceCounter();
-                float elapsed = renderer->last_exposure_counter != 0u ?
-                    (float)((double)(counter - renderer->last_exposure_counter) /
-                            (double)SDL_GetPerformanceFrequency()) : 0.0f;
-
-                target = fminf(fmaxf(target, 0.0002f), 1.0f);
-                if (renderer->adapted_luminance <= 0.0f ||
-                    renderer->history_valid == 0u || elapsed <= 0.0f) {
-                    renderer->adapted_luminance = target;
-                } else {
-                    float old_log = log2f(renderer->adapted_luminance);
-                    float target_log = log2f(target);
-                    float speed = old_log < target_log ? 2.0f : 1.0f;
-                    float alpha = 1.0f - expf(-elapsed * speed);
-
-                    renderer->adapted_luminance = exp2f(
-                        old_log + (target_log - old_log) * alpha);
-                }
-                renderer->last_exposure_counter = counter;
-            }
-        }
-        if (renderer->adapted_luminance <= 0.0f)
-            renderer->adapted_luminance = 0.125f;
-        renderer->auto_exposure = 0.125f / renderer->adapted_luminance;
-        frame_state.origin[3] = renderer->auto_exposure;
-    }
     if (renderer->previous_camera_valid != 0u) {
         float origin_delta = fabsf(frame_state.origin[0] -
             renderer->previous_frame_state.origin[0]) +
@@ -1747,9 +1782,20 @@ int renderer_vulkan_rtx_present(RendererVulkanRtx *renderer,
             sizeof(frame_state), error, error_size)) {
         return 0;
     }
+    {
+        uint64_t counter = SDL_GetPerformanceCounter();
+
+        tone_mapping_frame_time =
+            renderer->last_tone_mapping_counter != 0u ?
+            (float)((double)(counter -
+                renderer->last_tone_mapping_counter) /
+                (double)SDL_GetPerformanceFrequency()) : 0.0f;
+        renderer->last_tone_mapping_counter = counter;
+    }
     renderer_vulkan_rtx_update_descriptors(renderer);
     if (!renderer_vulkan_rtx_record_frame(
-            renderer, image_index, error, error_size)) {
+            renderer, image_index, tone_mapping_frame_time,
+            error, error_size)) {
         return 0;
     }
     result = vkResetFences(context->device, 1u, &context->frame_fence);

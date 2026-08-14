@@ -1,0 +1,180 @@
+/*
+Copyright (C) 2019, NVIDIA CORPORATION. All rights reserved.
+
+This program is free software; you can redistribute it and/or modify
+it under the terms of the GNU General Public License as published by
+the Free Software Foundation; either version 2 of the License, or
+(at your option) any later version.
+
+Q2RTX noise-aware tone-curve stage adapted for AB3D2's descriptor ABI.
+Upstream commit f2526e9a165949f66e91e82f0d63aa7bb2567b4d.
+*/
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+#include "q2rtx_common.glsl"
+#include "q2rtx_tone_mapping.glsl"
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant, std430) uniform PushConstants {
+    float reset_curve;
+    float frame_time;
+    float weights[14];
+} push;
+
+shared float shared_values[128];
+
+float compute_shared_sum(float value, uint index)
+{
+    shared_values[index] = value;
+    barrier();
+    for (uint width = 64u; width >= 1u; width /= 2u) {
+        if (index < width)
+            shared_values[index] += shared_values[index + width];
+        barrier();
+    }
+    value = shared_values[0];
+    barrier();
+    return value;
+}
+
+float compute_shared_max(float value, uint index)
+{
+    shared_values[index] = value;
+    barrier();
+    for (uint width = 64u; width >= 1u; width /= 2u) {
+        if (index < width)
+            shared_values[index] = max(
+                shared_values[index], shared_values[index + width]);
+        barrier();
+    }
+    value = shared_values[0];
+    barrier();
+    return value;
+}
+
+float compute_prefix_sum(float value, uint index)
+{
+    shared_values[index] = value;
+    barrier();
+    for (uint width = 1u; width < 128u; width *= 2u) {
+        uint block_index = index / width;
+        if ((block_index & 1u) != 0u)
+            shared_values[index] +=
+                shared_values[width * block_index - 1u];
+        barrier();
+    }
+    value = shared_values[index];
+    barrier();
+    return value;
+}
+
+void main()
+{
+    uint index = gl_LocalInvocationIndex;
+    float original_histogram = 1.0 +
+        float(tone_mapping.accumulator[index]) /
+            float(Q2RTX_FIXED_POINT_FRAC_MULTIPLIER);
+    float histogram_sum = compute_shared_sum(original_histogram, index);
+    float histogram_max = compute_shared_max(original_histogram, index);
+    tone_mapping.normalized[index] = original_histogram / histogram_max;
+    original_histogram /= histogram_sum;
+
+    float bin_log_luminance =
+        (float(index) / float(Q2RTX_HISTOGRAM_BINS)) * 32.0 - 24.0;
+    float histogram_cdf = compute_prefix_sum(original_histogram, index);
+    float histogram_cdf_previous = histogram_cdf - original_histogram;
+    float weight_sum = 0.0;
+    float bin_sum = 0.0;
+    if (0.70 <= histogram_cdf && histogram_cdf_previous <= 0.90) {
+        weight_sum = bin_log_luminance * original_histogram;
+        bin_sum = original_histogram;
+    }
+    weight_sum = compute_shared_sum(weight_sum, index);
+    bin_sum = compute_shared_sum(bin_sum, index);
+
+    float log_target_luminance = weight_sum / max(0.0001, bin_sum);
+    log_target_luminance = clamp(
+        log_target_luminance, log2(0.0002), log2(1.0));
+    if (push.reset_curve == 0.0) {
+        float old_log_luminance = tone_mapping.adapted_luminance;
+        if (old_log_luminance > 0.0)
+            old_log_luminance = log2(old_log_luminance);
+        float speed = old_log_luminance < log_target_luminance ? 2.0 : 1.0;
+        log_target_luminance = mix(
+            log_target_luminance, old_log_luminance,
+            exp(-push.frame_time * speed));
+    }
+    if (index == 0u)
+        tone_mapping.adapted_luminance = exp2(log_target_luminance);
+
+    if (bin_log_luminance < -12.0)
+        original_histogram = 0.0;
+    const float display_range = 7.0;
+    const float bin_width = 0.25;
+    const float range_over_bin_width = display_range / bin_width;
+    float reciprocal_histogram = original_histogram > 0.0 ?
+        1.0 / original_histogram : 0.0;
+    float threshold = 1e-16;
+    float reciprocal_sum = 0.0;
+    float omega_length = 0.0;
+    float threshold_passed = 0.0;
+    for (uint iteration = 0u; iteration < 16u; ++iteration) {
+        threshold_passed = step(threshold, original_histogram);
+        omega_length = compute_shared_sum(threshold_passed, index);
+        reciprocal_sum = compute_shared_sum(
+            reciprocal_histogram * threshold_passed, index);
+        threshold =
+            (omega_length - range_over_bin_width) / reciprocal_sum;
+    }
+    threshold_passed = step(threshold, original_histogram);
+    omega_length = compute_shared_sum(threshold_passed, index);
+    reciprocal_sum = compute_shared_sum(
+        reciprocal_histogram * threshold_passed, index);
+    float slope = (1.0 + reciprocal_histogram *
+        (range_over_bin_width - omega_length) / reciprocal_sum) *
+        threshold_passed;
+
+    shared_values[index] = slope;
+    barrier();
+    float filtered_slope = slope * push.weights[0];
+    for (int offset = -13; offset <= 13; ++offset) {
+        if (offset != 0)
+            filtered_slope += push.weights[abs(offset)] *
+                shared_values[clamp(int(index) + offset, 0, 127)];
+    }
+    float tone_curve = compute_prefix_sum(filtered_slope, index);
+    tone_curve = (tone_curve - filtered_slope) * bin_width - display_range;
+
+    const float noise_stop_bin = 48.0;
+    if (float(index) < noise_stop_bin) {
+        float tone_curve_at_noise =
+            shared_values[int(noise_stop_bin) - 1] * bin_width -
+            display_range;
+        float bin_log_at_noise =
+            ((noise_stop_bin - 1.0) / 128.0) * 32.0 - 24.0;
+        float fudge = -(tone_curve_at_noise - bin_log_at_noise) /
+            log_target_luminance;
+        float auto_exposure_curve =
+            bin_log_luminance - log_target_luminance * fudge;
+        tone_curve = mix(
+            auto_exposure_curve, tone_curve,
+            mix(smoothstep(0.5 * noise_stop_bin, noise_stop_bin,
+                           float(index)),
+                1.0, 0.5));
+    }
+
+    if (push.reset_curve != 0.0) {
+        if (index == 127u)
+            tone_mapping.tonecurve = 0.0;
+    } else {
+        float old_tone_curve = tone_mapping.curve[index];
+        float blend_speed = old_tone_curve < tone_curve ? 2.0 : 1.0;
+        tone_curve = mix(
+            tone_curve, old_tone_curve,
+            exp(-push.frame_time * blend_speed));
+    }
+    tone_mapping.curve[index] = tone_curve;
+    tone_mapping.accumulator[index] = 0u;
+}

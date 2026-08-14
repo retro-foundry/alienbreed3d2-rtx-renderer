@@ -20,7 +20,6 @@ layout(set = 0, binding = 10, std430) buffer DiagnosticCounters {
     uint exposure_luminance;
     uint direct_light_energy;
     uint source_gouraud_energy;
-    uint exposure_histogram[128];
 } diagnostics;
 layout(set = 0, binding = 17, std430) readonly buffer FrameUniform {
     FrameState frame;
@@ -92,33 +91,6 @@ void main()
     } else if (position_depth.w < frame.projection.w) {
         view_depth = dot(position_depth.xyz - frame.origin.xyz,
                          frame.forward.xyz);
-    }
-    /* Q2RTX tone_mapping_histogram.comp: log2 luminance in [-24,+8],
-     * tent-filtered between adjacent bins with centre-weighted saliency. */
-    if ((pixel.x & 3) == 0 && (pixel.y & 3) == 0 && debug_view == 0u) {
-        float pixel_luminance = luminance(radiance);
-
-        if (pixel_luminance > 0.0) {
-            vec2 screen_position =
-                (vec2(pixel) + vec2(0.5)) / vec2(render_size);
-            float weight = clamp(
-                1.0 - length(screen_position - vec2(0.5)) * 1.5,
-                0.01, 1.0);
-            float normalized_log =
-                (log2(max(pixel_luminance, exp2(-24.0))) + 24.0) / 32.0;
-            float histogram_bin = clamp(
-                normalized_log * 128.0, 0.0, 127.0);
-            uint left_bin = uint(histogram_bin);
-            uint right_bin = left_bin + 1u;
-            float right_weight = fract(histogram_bin) * weight;
-            float left_weight = weight - right_weight;
-
-            atomicAdd(diagnostics.exposure_histogram[left_bin],
-                      uint(left_weight * 128.0));
-            if (right_bin < 128u)
-                atomicAdd(diagnostics.exposure_histogram[right_bin],
-                          uint(right_weight * 128.0));
-        }
     }
     imageStore(current_resolved, pixel,
                vec4(q2rtx_pq_encode(radiance), view_depth));

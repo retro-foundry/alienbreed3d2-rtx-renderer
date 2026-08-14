@@ -444,23 +444,6 @@ void get_reflectivity(vec3 base_color, float metallic,
     base_reflectivity = mix(vec3(dielectric_specular), base_color, metallic);
 }
 
-/* Q2RTX tone_mapping_apply.comp's auto-exposure branch.  The caller supplies
- * exp2(tm_exposure_bias - 2) / adapted_luminance as exposure; Q2RTX defaults
- * that numerator to 0.125 and uses a white point of 10. */
-vec3 q2rtx_autoexposure_tone_map(vec3 color, float exposure)
-{
-    float input_luminance = max(
-        dot(color, vec3(0.2126, 0.7152, 0.0722)), exp2(-24.0));
-    float scaled_luminance = input_luminance * exposure;
-    const float white_point_squared = 100.0;
-    float mapped_luminance =
-        (scaled_luminance *
-         (1.0 + scaled_luminance / white_point_squared)) /
-        (1.0 + scaled_luminance);
-
-    return max(vec3(0.0), color * mapped_luminance / input_luminance);
-}
-
 /* Q2RTX's TAAU filters in perceptual-quantizer space so high-radiance
  * emissive detail does not make the temporal clipping window excessively
  * broad in ordinary scene tones. */

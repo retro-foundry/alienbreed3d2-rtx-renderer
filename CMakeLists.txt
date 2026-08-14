@@ -78,7 +78,8 @@ function(ab3d2_attach_rtx_renderer)
   set(shader_sources)
   foreach(shader_name IN ITEMS
           primary.rgen direct.rgen indirect.rgen primary.rmiss shadow.rmiss
-          primary.rchit temporal.comp atrous.comp compose.comp composite.comp)
+          primary.rchit temporal.comp atrous.comp compose.comp taau.comp
+          tone_mapping_curve.comp composite.comp)
     list(APPEND shader_sources "${shader_source_dir}/${shader_name}")
   endforeach()
   # SPIR-V is part of the renderer's runtime ABI: ray-payload changes in an
@@ -94,7 +95,8 @@ function(ab3d2_attach_rtx_renderer)
   )
   foreach(shader_name IN ITEMS
           primary.rgen direct.rgen indirect.rgen primary.rmiss shadow.rmiss
-          primary.rchit temporal.comp atrous.comp compose.comp composite.comp)
+          primary.rchit temporal.comp atrous.comp compose.comp taau.comp
+          tone_mapping_curve.comp composite.comp)
     set(shader_source "${shader_source_dir}/${shader_name}")
     set(shader_output "${shader_output_dir}/${shader_name}.spv")
     add_custom_command(TARGET ab3d2_rtx_shaders POST_BUILD

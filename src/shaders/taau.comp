@@ -1,0 +1,218 @@
+/*
+Copyright (C) 2019, NVIDIA CORPORATION. All rights reserved.
+
+GPLv2-or-later adaptation of Q2RTX's TAAU and tone-mapping histogram stages.
+Upstream commit f2526e9a165949f66e91e82f0d63aa7bb2567b4d.
+*/
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+#include "q2rtx_common.glsl"
+#include "q2rtx_tone_mapping.glsl"
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 17, std430) readonly buffer FrameUniform {
+    FrameState frame;
+};
+layout(set = 0, binding = 20, rgba32f) uniform image2D g_position_depth;
+layout(set = 0, binding = 22, rgba16f) uniform image2D g_motion;
+layout(set = 0, binding = 33, rgba16f) uniform image2D current_resolved;
+layout(set = 0, binding = 34, rgba16f) uniform image2D taa_history_a;
+layout(set = 0, binding = 35, rgba16f) uniform image2D taa_history_b;
+
+shared uint shared_histogram[128];
+
+vec4 load_taa(bool first, ivec2 pixel)
+{
+    return first ? imageLoad(taa_history_a, pixel) :
+                   imageLoad(taa_history_b, pixel);
+}
+
+void store_taa(bool first, ivec2 pixel, vec3 value, float view_depth)
+{
+    if (first) imageStore(taa_history_a, pixel, vec4(value, view_depth));
+    else imageStore(taa_history_b, pixel, vec4(value, view_depth));
+}
+
+vec4 catmull_weights(float fraction)
+{
+    float f2 = fraction * fraction;
+    float f3 = f2 * fraction;
+    float w0 = f2 - 0.5 * (f3 + fraction);
+    float w1 = 1.5 * f3 - 2.5 * f2 + 1.0;
+    float w3 = 0.5 * (f3 - f2);
+    return vec4(w0, w1, 1.0 - w0 - w1 - w3, w3);
+}
+
+/* Exact 16-tap Catmull-Rom for storage images. Q2RTX uses the equivalent
+ * nine-tap form through a linearly filtered sampled image. */
+vec3 sample_taa_catmull_rom(bool first, vec2 coordinate)
+{
+    ivec2 size = imageSize(taa_history_a);
+    vec2 center = floor(coordinate - vec2(0.5)) + vec2(0.5);
+    ivec2 base = ivec2(floor(center));
+    vec2 fraction = coordinate - center;
+    vec4 weight_x = catmull_weights(fraction.x);
+    vec4 weight_y = catmull_weights(fraction.y);
+    vec3 sum = vec3(0.0);
+
+    for (int y = 0; y < 4; ++y) {
+        for (int x = 0; x < 4; ++x) {
+            ivec2 sample_pixel = clamp(base + ivec2(x - 1, y - 1),
+                                       ivec2(0), size - ivec2(1));
+            sum += load_taa(first, sample_pixel).rgb *
+                   weight_x[x] * weight_y[y];
+        }
+    }
+    return sum;
+}
+
+void main()
+{
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 output_size = imageSize(taa_history_a);
+    bool valid = all(lessThan(pixel, output_size));
+    uint local_index = gl_LocalInvocationIndex;
+    if (local_index < 128u)
+        shared_histogram[local_index] = 0u;
+    barrier();
+
+    vec3 scene_radiance = vec3(0.0);
+    if (valid && frame.overlay_control.y == 0u) {
+        vec2 output_uv = (vec2(pixel) + vec2(0.5)) / vec2(output_size);
+        ivec2 render_size = imageSize(current_resolved);
+        vec2 nearest_render_position =
+            (vec2(pixel) + vec2(0.5)) *
+                (vec2(render_size) / vec2(output_size)) -
+            vec2(0.5) - frame.temporal_values.xy;
+        ivec2 render_pixel = clamp(ivec2(round(nearest_render_position)),
+                                   ivec2(0), render_size - ivec2(1));
+        vec4 motion = imageLoad(g_motion, render_pixel);
+        float primary_emissive_change = clamp(fract(motion.w) * 2.0,
+                                               0.0, 1.0);
+        uint debug_view = frame.temporal_control.z;
+        vec4 current_sample = imageLoad(current_resolved, render_pixel);
+        vec3 current_pq = current_sample.rgb;
+        scene_radiance = q2rtx_pq_decode(current_pq);
+        bool read_a = frame.temporal_control.w == 0u;
+        bool write_a = !read_a;
+        float history_depth = current_sample.a;
+
+        if (frame.temporal_control.y == 0u && debug_view == 0u) {
+            for (int y = -1; y <= 1; ++y) {
+                for (int x = -1; x <= 1; ++x) {
+                    ivec2 sample_pixel = clamp(render_pixel + ivec2(x, y),
+                        ivec2(0), render_size - ivec2(1));
+                    vec4 candidate = imageLoad(g_motion, sample_pixel);
+                    if (dot(candidate.xy, candidate.xy) >
+                        dot(motion.xy, motion.xy)) motion = candidate;
+                }
+            }
+            if (history_depth < 0.0) {
+                float current_scroll =
+                    atan(frame.forward.x, frame.forward.z) / M_PI;
+                float previous_scroll = atan(
+                    frame.previous_forward.x,
+                    frame.previous_forward.z) / M_PI;
+                float wrapped_delta = current_scroll - previous_scroll;
+                wrapped_delta -= round(wrapped_delta);
+                motion.xy = vec2(wrapped_delta, 0.0);
+            }
+            vec2 previous_position =
+                (output_uv + motion.xy) * vec2(output_size);
+            ivec2 previous_pixel = ivec2(
+                floor(previous_position - vec2(0.5)));
+            bool history_valid =
+                all(greaterThanEqual(previous_pixel, ivec2(1))) &&
+                all(lessThan(previous_pixel, output_size - ivec2(2)));
+            float previous_depth = history_valid ?
+                load_taa(read_a, ivec2(round(
+                    previous_position - vec2(0.5)))).a : 0.0;
+            if (history_valid && history_depth < 0.0)
+                history_valid = previous_depth < 0.0;
+            if (history_valid) {
+                vec3 moment1 = vec3(0.0);
+                vec3 moment2 = vec3(0.0);
+                for (int y = -1; y <= 1; ++y) {
+                    for (int x = -1; x <= 1; ++x) {
+                        if (x == 0 && y == 0) continue;
+                        ivec2 sample_pixel = clamp(
+                            render_pixel + ivec2(x, y), ivec2(0),
+                            render_size - ivec2(1));
+                        vec3 sample_pq =
+                            imageLoad(current_resolved, sample_pixel).rgb;
+                        moment1 += sample_pq;
+                        moment2 += sample_pq * sample_pq;
+                    }
+                }
+                const float anti_sparkle_scale = 1.41421356237;
+                current_pq = min(
+                    current_pq, anti_sparkle_scale * moment1 / 8.0);
+                moment1 += current_pq;
+                moment2 += current_pq * current_pq;
+                moment1 /= 9.0;
+                moment2 /= 9.0;
+                vec3 sigma = sqrt(max(
+                    moment2 - moment1 * moment1, vec3(0.0)));
+                vec3 history_pq = sample_taa_catmull_rom(
+                    read_a, previous_position);
+                history_pq = clamp(
+                    history_pq, moment1 - sigma, moment1 + sigma);
+                float motion_weight = smoothstep(
+                    0.0, 1.0,
+                    length(motion.xy * vec2(output_size)));
+                vec2 sample_delta = nearest_render_position -
+                    round(nearest_render_position);
+                float sample_weight = clamp(
+                    1.0 - (float(output_size.x) / float(render_size.x)) *
+                        dot(sample_delta, sample_delta),
+                    0.0, 1.0);
+                float current_weight = clamp(
+                    max(motion_weight, sample_weight) * 0.1, 0.0, 1.0);
+                current_weight = max(
+                    current_weight,
+                    clamp(primary_emissive_change * 31.0, 0.0, 1.0));
+                scene_radiance = q2rtx_pq_decode(mix(
+                    history_pq, current_pq, current_weight));
+            }
+        }
+        store_taa(write_a, pixel, q2rtx_pq_encode(scene_radiance),
+                  history_depth);
+
+        if (debug_view == 0u) {
+            float pixel_luminance = luminance(scene_radiance);
+            if (pixel_luminance > 0.0) {
+                float log_luminance = log2(max(
+                    pixel_luminance, exp2(Q2RTX_MIN_LOG_LUMINANCE)));
+                float histogram_bin = clamp(
+                    (log_luminance * Q2RTX_LOG_LUMINANCE_SCALE +
+                     Q2RTX_LOG_LUMINANCE_BIAS) *
+                        float(Q2RTX_HISTOGRAM_BINS),
+                    0.0, float(Q2RTX_HISTOGRAM_BINS - 1u));
+                uint left_bin = uint(histogram_bin);
+                uint right_bin = left_bin + 1u;
+                float weight = clamp(
+                    1.0 - length(vec2(pixel) / vec2(output_size) -
+                                 vec2(0.5)) * 1.5,
+                    0.01, 1.0);
+                float right_weight = fract(histogram_bin) * weight;
+                float left_weight = weight - right_weight;
+                atomicAdd(shared_histogram[left_bin],
+                          uint(left_weight *
+                              float(Q2RTX_FIXED_POINT_FRAC_MULTIPLIER)));
+                if (right_bin < Q2RTX_HISTOGRAM_BINS)
+                    atomicAdd(shared_histogram[right_bin],
+                              uint(right_weight *
+                                  float(Q2RTX_FIXED_POINT_FRAC_MULTIPLIER)));
+            }
+        }
+    }
+
+    barrier();
+    if (local_index < 128u) {
+        uint local_value = shared_histogram[local_index];
+        if (local_value != 0u)
+            atomicAdd(tone_mapping.accumulator[local_index], local_value);
+    }
+}
