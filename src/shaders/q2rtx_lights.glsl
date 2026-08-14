@@ -1,0 +1,173 @@
+/*
+Copyright (C) 2019, NVIDIA CORPORATION. All rights reserved.
+
+This program is free software; you can redistribute it and/or modify
+it under the terms of the GNU General Public License as published by
+the Free Software Foundation; either version 2 of the License, or
+(at your option) any later version.
+
+AB3D2 adaptation of Q2RTX bsp_mesh.c emissive polygons and
+light_lists.h projected-triangle sampling. Authored ZoneT PVST rows replace
+Quake PVS cluster lists; each selected polygon is still sampled uniformly in
+solid angle exactly as Q2RTX does.
+Upstream commit f2526e9a165949f66e91e82f0d63aa7bb2567b4d.
+*/
+
+#ifndef AB3D2_Q2RTX_LIGHTS_GLSL
+#define AB3D2_Q2RTX_LIGHTS_GLSL
+
+layout(set = 0, binding = 15, std430) readonly buffer EmissiveLights {
+    /* light count, list count, list-index count, source-PVS list count */
+    uvec4 light_control;
+    vec4 light_data[];
+};
+
+struct EmissiveLight {
+    vec3 positions[3];
+    vec3 radiance;
+};
+
+struct EmissiveLightSample {
+    vec3 position;
+    vec3 direction;
+    vec3 weighted_radiance;
+    float distance_to_light;
+    float pdfw;
+    uint light_index;
+};
+
+EmissiveLight get_emissive_light(uint index)
+{
+    uint base = index * 4u;
+    EmissiveLight light;
+
+    light.positions[0] = light_data[base].xyz;
+    light.positions[1] = light_data[base + 1u].xyz;
+    light.positions[2] = light_data[base + 2u].xyz;
+    light.radiance = light_data[base + 3u].xyz;
+    return light;
+}
+
+uint get_emissive_packed_word(uint relative_word)
+{
+    return floatBitsToUint(
+        light_data[relative_word >> 2u][relative_word & 3u]);
+}
+
+uint get_emissive_list_offset(uint list_index)
+{
+    return get_emissive_packed_word(
+        light_control.x * 16u + list_index);
+}
+
+uint get_emissive_list_light(uint list_entry)
+{
+    return get_emissive_packed_word(
+        light_control.x * 16u + light_control.y + 1u + list_entry);
+}
+
+/* Q2RTX light_lists.h evaluates at most eight polygon candidates from the
+ * current BSP/PVS list, partitioning longer lists without bias. AB3D2's
+ * authored ZoneT PVST rows are the corresponding visibility authority. */
+bool sample_emissive_light(vec3 position, vec3 normal, uint zone_index,
+                           vec3 view_direction, float phong_exponent,
+                           float phong_scale, float phong_weight, vec3 rng,
+                           out EmissiveLightSample light_sample)
+{
+    const uint maximum_candidates = 8u;
+    float candidate_masses[8];
+    uint candidate_indices[8];
+    uint list_index;
+    uint list_start;
+    uint list_end;
+    uint light_count;
+    uint partitions;
+    uint partition_index;
+    uint stride;
+    uint candidate_count = 0u;
+    float total_mass = 0.0;
+    float selection_probability = 0.0;
+    uint selected_light = 0xffffffffu;
+
+    light_sample.position = vec3(0.0);
+    light_sample.direction = vec3(0.0);
+    light_sample.weighted_radiance = vec3(0.0);
+    light_sample.distance_to_light = 0.0;
+    light_sample.pdfw = 0.0;
+    light_sample.light_index = 0xffffffffu;
+    if (light_control.x == 0u || light_control.y == 0u) return false;
+    list_index = zone_index < light_control.w ?
+        zone_index : light_control.y - 1u;
+    list_start = get_emissive_list_offset(list_index);
+    list_end = get_emissive_list_offset(list_index + 1u);
+    if (list_end <= list_start) return false;
+    light_count = list_end - list_start;
+    partitions = (light_count + maximum_candidates - 1u) /
+        maximum_candidates;
+    float partition_selector = rng.x * float(partitions);
+    partition_index = min(uint(partition_selector), partitions - 1u);
+    rng.x = fract(partition_selector);
+    stride = partitions;
+    for (uint entry = list_start + partition_index;
+         entry < list_end && candidate_count < maximum_candidates;
+         entry += stride) {
+        uint light_index = get_emissive_list_light(entry);
+        EmissiveLight candidate = get_emissive_light(light_index);
+        float mass = triangle_solid_angle_mass(
+            candidate.positions[0], candidate.positions[1],
+            candidate.positions[2], position, normal, view_direction,
+            phong_exponent, phong_scale, phong_weight) *
+            max(luminance(candidate.radiance), 0.0);
+
+        candidate_indices[candidate_count] = light_index;
+        candidate_masses[candidate_count] = mass;
+        total_mass += mass;
+        ++candidate_count;
+    }
+    if (total_mass <= 0.0 || candidate_count == 0u) return false;
+    {
+        float selection = rng.x * total_mass;
+
+        for (uint candidate_index = 0u;
+             candidate_index < candidate_count; ++candidate_index) {
+            selected_light = candidate_indices[candidate_index];
+            selection_probability = candidate_masses[candidate_index] /
+                (total_mass * float(partitions));
+            selection -= candidate_masses[candidate_index];
+            if (selection <= 0.0) break;
+        }
+    }
+    if (selected_light == 0xffffffffu || selection_probability <= 0.0)
+        return false;
+    {
+        EmissiveLight light = get_emissive_light(selected_light);
+        vec3 light_normal;
+        float projected_pdf;
+        vec3 light_position = sample_projected_triangle(
+            position, light.positions[0], light.positions[1],
+            light.positions[2], rng.yz,
+            light_normal, projected_pdf);
+        vec3 to_light = light_position - position;
+        float distance_to_light = length(to_light);
+        vec3 direction = distance_to_light > 1e-6 ?
+            to_light / distance_to_light : vec3(0.0);
+        /* Q2RTX light_lists.h:LdotNL: polygon lights emit only through their
+         * authored front face. abs() made floor/ceiling lights illuminate the
+         * sealed space behind them and raised otherwise black rooms. */
+        float light_cosine = max(0.0, -dot(light_normal, direction));
+        float total_pdf = projected_pdf * selection_probability;
+
+        if (total_pdf <= 0.0 || light_cosine <= 0.0 ||
+            distance_to_light <= RAY_ENDPOINT_MARGIN) return false;
+        light_sample.position = light_position;
+        light_sample.direction = direction;
+        light_sample.distance_to_light = distance_to_light;
+        light_sample.pdfw = total_pdf;
+        light_sample.light_index = selected_light;
+        light_sample.weighted_radiance = light.radiance * sqrt(light_cosine) /
+            total_pdf;
+    }
+    return true;
+}
+
+#endif

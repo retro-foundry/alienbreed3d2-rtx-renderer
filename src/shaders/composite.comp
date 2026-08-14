@@ -1,0 +1,332 @@
+/*
+Copyright (C) 2019, NVIDIA CORPORATION. All rights reserved.
+
+GPLv2-or-later adaptation of Q2RTX's separated lighting composition and TAAU.
+Upstream commit f2526e9a165949f66e91e82f0d63aa7bb2567b4d.
+*/
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+#include "q2rtx_common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 1, rgba8) uniform image2D output_image;
+struct OverlayGlyph {
+    ivec4 rectangle;
+    vec4 texture_rectangle;
+    vec4 color;
+};
+layout(set = 0, binding = 6, std430) readonly buffer OverlayGlyphs {
+    OverlayGlyph glyphs[];
+};
+layout(set = 0, binding = 7) uniform sampler2D overlay_atlas;
+struct SpriteRecord {
+    vec4 center_and_half_width;
+    vec4 right_and_full_top;
+    vec4 vertical_and_opacity;
+    vec4 texture_rectangle;
+    uvec4 control;
+};
+layout(set = 0, binding = 8, std430) readonly buffer SpriteRecords {
+    SpriteRecord sprites[];
+};
+layout(set = 0, binding = 9) uniform sampler2D sprite_atlas;
+layout(set = 0, binding = 10, std430) buffer DiagnosticCounters {
+    uint projectile_pixels;
+    uint view_weapon_pixels;
+    uint view_weapon_rgb_checksum;
+    uint indirect_ray_hits;
+    uint indirect_light_energy;
+    uint exposure_luminance;
+    uint direct_light_energy;
+    uint exposure_histogram[128];
+} diagnostics;
+struct ViewWeaponTriangle {
+    vec4 point0;
+    vec4 point1;
+    vec4 point2;
+    vec4 uv01;
+    vec4 uv2;
+    uvec4 control;
+};
+layout(set = 0, binding = 11, std430) readonly buffer ViewWeaponTriangles {
+    ViewWeaponTriangle view_weapon_triangles[];
+};
+layout(set = 0, binding = 12) uniform sampler2D view_weapon_atlas;
+layout(set = 0, binding = 17, std430) readonly buffer FrameUniform {
+    FrameState frame;
+};
+layout(set = 0, binding = 20, rgba32f) uniform image2D g_position_depth;
+layout(set = 0, binding = 22, rgba16f) uniform image2D g_motion;
+layout(set = 0, binding = 33, rgba16f) uniform image2D current_resolved;
+layout(set = 0, binding = 34, rgba16f) uniform image2D taa_history_a;
+layout(set = 0, binding = 35, rgba16f) uniform image2D taa_history_b;
+
+float edge_value(vec2 a, vec2 b, vec2 point)
+{
+    return (point.x - a.x) * (b.y - a.y) -
+           (point.y - a.y) * (b.x - a.x);
+}
+
+vec4 load_taa(bool first, ivec2 pixel)
+{
+    return first ? imageLoad(taa_history_a, pixel) :
+                   imageLoad(taa_history_b, pixel);
+}
+
+void store_taa(bool first, ivec2 pixel, vec3 value, float view_depth)
+{
+    if (first) imageStore(taa_history_a, pixel, vec4(value, view_depth));
+    else imageStore(taa_history_b, pixel, vec4(value, view_depth));
+}
+
+vec4 catmull_weights(float fraction)
+{
+    float f2 = fraction * fraction;
+    float f3 = f2 * fraction;
+    float w0 = f2 - 0.5 * (f3 + fraction);
+    float w1 = 1.5 * f3 - 2.5 * f2 + 1.0;
+    float w3 = 0.5 * (f3 - f2);
+    return vec4(w0, w1, 1.0 - w0 - w1 - w3, w3);
+}
+
+/* Exact 16-tap Catmull-Rom for storage images. Q2RTX uses the equivalent
+ * nine-tap form through a linearly filtered sampled image. */
+vec3 sample_taa_catmull_rom(bool first, vec2 coordinate)
+{
+    ivec2 size = imageSize(taa_history_a);
+    vec2 center = floor(coordinate - vec2(0.5)) + vec2(0.5);
+    ivec2 base = ivec2(floor(center));
+    vec2 fraction = coordinate - center;
+    vec4 weight_x = catmull_weights(fraction.x);
+    vec4 weight_y = catmull_weights(fraction.y);
+    vec3 sum = vec3(0.0);
+
+    for (int y = 0; y < 4; ++y) {
+        for (int x = 0; x < 4; ++x) {
+            ivec2 sample_pixel = clamp(base + ivec2(x - 1, y - 1),
+                                       ivec2(0), size - ivec2(1));
+            sum += load_taa(first, sample_pixel).rgb *
+                   weight_x[x] * weight_y[y];
+        }
+    }
+    return sum;
+}
+
+void main()
+{
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 output_size = imageSize(output_image);
+    if (any(greaterThanEqual(pixel, output_size))) return;
+    vec2 output_uv = (vec2(pixel) + vec2(0.5)) / vec2(output_size);
+    ivec2 render_size = imageSize(current_resolved);
+    /* Map the unjittered output pixel back onto the jittered render grid.
+     * Omitting this subtraction made each frame resolve a different world
+     * location and was the main source of the soft/dragging image. */
+    vec2 nearest_render_position =
+        (vec2(pixel) + vec2(0.5)) *
+            (vec2(render_size) / vec2(output_size)) -
+        vec2(0.5) - frame.temporal_values.xy;
+    ivec2 render_pixel = clamp(ivec2(round(nearest_render_position)),
+                               ivec2(0), render_size - ivec2(1));
+    vec2 screen = output_uv * 2.0 - 1.0;
+    screen.y = -screen.y;
+    vec3 direction = normalize(frame.forward.xyz +
+        frame.right.xyz * screen.x * frame.projection.x +
+        frame.up.xyz * screen.y * frame.projection.y);
+    vec4 output_color;
+
+    if (frame.overlay_control.y != 0u) {
+        output_color = frame.clear_color;
+    } else {
+        vec4 position_depth = imageLoad(g_position_depth, render_pixel);
+        vec4 motion = imageLoad(g_motion, render_pixel);
+        uint debug_view = frame.temporal_control.z;
+        vec4 current_sample = imageLoad(current_resolved, render_pixel);
+        vec3 current_pq = current_sample.rgb;
+        vec3 scene_radiance = q2rtx_pq_decode(current_pq);
+
+        bool read_a = frame.temporal_control.w == 0u;
+        bool write_a = !read_a;
+        float history_depth = current_sample.a;
+        if (frame.temporal_control.y == 0u && debug_view == 0u) {
+            /* Match Q2RTX's longest-vector selection at silhouettes. */
+            for (int y = -1; y <= 1; ++y) {
+                for (int x = -1; x <= 1; ++x) {
+                    ivec2 sample_pixel = clamp(render_pixel + ivec2(x, y),
+                        ivec2(0), render_size - ivec2(1));
+                    vec4 candidate = imageLoad(g_motion, sample_pixel);
+                    if (dot(candidate.xy, candidate.xy) >
+                        dot(motion.xy, motion.xy)) motion = candidate;
+                }
+            }
+            if (history_depth < 0.0) {
+                /* Draw_SkyBackdrop is screen-Y anchored and scrolls only with
+                 * yaw. Preserve that exact mapping in the history lookup. */
+                float current_scroll =
+                    atan(frame.forward.x, frame.forward.z) / M_PI;
+                float previous_scroll = atan(
+                    frame.previous_forward.x,
+                    frame.previous_forward.z) / M_PI;
+                float wrapped_delta = current_scroll - previous_scroll;
+                wrapped_delta -= round(wrapped_delta);
+                motion.xy = vec2(wrapped_delta, 0.0);
+            }
+            vec2 previous_position =
+                (output_uv + motion.xy) * vec2(output_size);
+            ivec2 previous_pixel = ivec2(
+                floor(previous_position - vec2(0.5)));
+            bool valid = all(greaterThanEqual(previous_pixel, ivec2(1))) &&
+                all(lessThan(previous_pixel, output_size - ivec2(2)));
+            float previous_depth = valid ?
+                load_taa(read_a, ivec2(round(
+                    previous_position - vec2(0.5)))).a : 0.0;
+            if (valid && history_depth < 0.0) {
+                valid = previous_depth < 0.0;
+            }
+            if (valid) {
+                /* Q2RTX asvgf_taau.comp anti-sparkle: clamp the current PQ
+                 * sample against the mean of its eight neighbours before
+                 * computing the NCC window. This removes isolated path-
+                 * tracing fireflies without clipping stable highlights. */
+                vec3 moment1 = vec3(0.0);
+                vec3 moment2 = vec3(0.0);
+                for (int y = -1; y <= 1; ++y) {
+                    for (int x = -1; x <= 1; ++x) {
+                        if (x == 0 && y == 0) continue;
+                        ivec2 sample_pixel = clamp(
+                            render_pixel + ivec2(x, y), ivec2(0),
+                            render_size - ivec2(1));
+                        vec3 sample_pq =
+                            imageLoad(current_resolved, sample_pixel).rgb;
+                        moment1 += sample_pq;
+                        moment2 += sample_pq * sample_pq;
+                    }
+                }
+                const float anti_sparkle_scale = 1.41421356237;
+                current_pq = min(
+                    current_pq, anti_sparkle_scale * moment1 / 8.0);
+                moment1 += current_pq;
+                moment2 += current_pq * current_pq;
+                moment1 /= 9.0;
+                moment2 /= 9.0;
+                vec3 sigma = sqrt(max(moment2 - moment1 * moment1,
+                                      vec3(0.0)));
+                vec3 history_pq = sample_taa_catmull_rom(
+                    read_a, previous_position);
+                history_pq = clamp(history_pq, moment1 - sigma,
+                                   moment1 + sigma);
+                float motion_weight = smoothstep(
+                    0.0, 1.0,
+                    length(motion.xy * vec2(output_size)));
+                vec2 sample_delta =
+                    nearest_render_position -
+                    round(nearest_render_position);
+                float sample_weight = clamp(
+                    1.0 - (float(output_size.x) / float(render_size.x)) *
+                        dot(sample_delta, sample_delta), 0.0, 1.0);
+                float current_weight = clamp(
+                    max(motion_weight, sample_weight) * 0.1, 0.0, 1.0);
+                scene_radiance = q2rtx_pq_decode(mix(
+                    history_pq, current_pq, current_weight));
+            }
+        }
+        store_taa(write_a, pixel, q2rtx_pq_encode(scene_radiance),
+                  history_depth);
+
+        float nearest_sprite_distance = position_depth.w;
+        for (uint index = 0u; index < frame.sprite_control.x; ++index) {
+            SpriteRecord sprite = sprites[index];
+            vec3 center = sprite.center_and_half_width.xyz;
+            vec3 right = sprite.right_and_full_top.xyz;
+            vec3 plane_normal = normalize(cross(right, vec3(0.0, 1.0, 0.0)));
+            float denominator = dot(direction, plane_normal);
+            if (abs(denominator) < 1e-6) continue;
+            float distance_to_sprite = dot(center - frame.origin.xyz,
+                                           plane_normal) / denominator;
+            if (distance_to_sprite < frame.projection.z ||
+                distance_to_sprite >= position_depth.w) continue;
+            vec3 hit = frame.origin.xyz + direction * distance_to_sprite;
+            float horizontal = dot(hit - center, right) /
+                sprite.center_and_half_width.w;
+            float top = min(sprite.right_and_full_top.w,
+                            sprite.vertical_and_opacity.y);
+            float bottom = max(sprite.vertical_and_opacity.x,
+                               sprite.vertical_and_opacity.z);
+            if (horizontal < -1.0 || horizontal > 1.0 ||
+                hit.y > top || hit.y < bottom || top <= bottom) continue;
+            float u = horizontal * 0.5 + 0.5;
+            float v = (sprite.right_and_full_top.w - hit.y) /
+                (sprite.right_and_full_top.w - sprite.vertical_and_opacity.x);
+            vec4 texel = texture(sprite_atlas, mix(
+                sprite.texture_rectangle.xy, sprite.texture_rectangle.zw,
+                vec2(u, v)));
+            float alpha = texel.a * sprite.vertical_and_opacity.w;
+            if (alpha <= 0.0) continue;
+            if ((sprite.control.x & 1u) != 0u)
+                scene_radiance += texel.rgb * alpha;
+            else if (distance_to_sprite < nearest_sprite_distance) {
+                scene_radiance = mix(scene_radiance, texel.rgb, alpha);
+                nearest_sprite_distance = distance_to_sprite;
+            }
+            if ((sprite.control.x & 2u) != 0u)
+                atomicAdd(diagnostics.projectile_pixels, 1u);
+        }
+        for (uint index = 0u; index < frame.sprite_control.y; ++index) {
+            ViewWeaponTriangle triangle = view_weapon_triangles[index];
+            vec2 a = triangle.point0.xy;
+            vec2 b = triangle.point1.xy;
+            vec2 c = triangle.point2.xy;
+            float denominator = edge_value(a, b, c);
+            if (abs(denominator) < 1e-10) continue;
+            vec3 barycentric = vec3(edge_value(b, c, screen),
+                                    edge_value(c, a, screen),
+                                    edge_value(a, b, screen)) / denominator;
+            if (any(lessThan(barycentric, vec3(-1e-5)))) continue;
+            vec3 inverse_depth = vec3(1.0 / triangle.point0.z,
+                                      1.0 / triangle.point1.z,
+                                      1.0 / triangle.point2.z);
+            vec3 perspective = barycentric * inverse_depth /
+                dot(barycentric, inverse_depth);
+            vec2 uv = triangle.uv01.xy * perspective.x +
+                      triangle.uv01.zw * perspective.y +
+                      triangle.uv2.xy * perspective.z;
+            float source_light = triangle.point0.w * perspective.x +
+                                 triangle.point1.w * perspective.y +
+                                 triangle.point2.w * perspective.z;
+            vec4 texel = texture(view_weapon_atlas, uv);
+            if (texel.a <= 0.0) continue;
+            vec3 weapon = texel.rgb * clamp(source_light, 0.0, 1.25);
+            if (triangle.control.x != 0u)
+                scene_radiance += weapon * texel.a;
+            else scene_radiance = mix(scene_radiance, weapon, texel.a);
+            atomicAdd(diagnostics.view_weapon_pixels, 1u);
+            uvec3 encoded = uvec3(clamp(weapon, 0.0, 1.0) * 255.0);
+            atomicAdd(diagnostics.view_weapon_rgb_checksum,
+                      encoded.r * 3u + encoded.g * 5u + encoded.b * 7u);
+        }
+        /* frame.origin.w carries the CPU-smoothed auto-exposure factor. */
+        float exposure = frame.origin.w > 0.0 ? frame.origin.w : 1.0;
+        vec3 mapped = q2rtx_autoexposure_tone_map(
+            scene_radiance, exposure);
+        output_color = vec4(pow(mapped, vec3(1.0 / 2.2)), 1.0);
+    }
+
+    for (uint index = 0u; index < frame.overlay_control.x; ++index) {
+        OverlayGlyph glyph = glyphs[index];
+        ivec2 relative = pixel - glyph.rectangle.xy;
+        if (relative.x >= 0 && relative.y >= 0 &&
+            relative.x < glyph.rectangle.z && relative.y < glyph.rectangle.w) {
+            vec2 coordinate = (vec2(relative) + vec2(0.5)) /
+                vec2(glyph.rectangle.zw);
+            vec4 texel = texture(overlay_atlas, mix(
+                glyph.texture_rectangle.xy, glyph.texture_rectangle.zw,
+                coordinate));
+            float alpha = texel.a * glyph.color.a;
+            output_color.rgb = mix(output_color.rgb,
+                                   texel.rgb * glyph.color.rgb, alpha);
+        }
+    }
+    imageStore(output_image, pixel, output_color);
+}

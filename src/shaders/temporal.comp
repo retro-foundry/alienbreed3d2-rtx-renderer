@@ -1,0 +1,228 @@
+/*
+Copyright (C) 2018 Christoph Schied
+Copyright (C) 2019, NVIDIA CORPORATION. All rights reserved.
+
+GPLv2-or-later AB3D2 adaptation of Q2RTX ASVGF temporal reprojection
+(asvgf_temporal.comp): every single-GPU pixel receives a fresh sample,
+bilinear history taps are validated by depth and normal, temporal moments
+blend toward 3x3 spatial moments, and the sparse low-frequency channel uses
+Q2RTX's neighbourhood deflicker before accumulation. Q2RTX's gradient antilag
+is deliberately not approximated from independently noisy samples; this
+emissive-only scene has no analytic light animation, and geometry changes are
+handled by reprojection rejection/history invalidation.
+Upstream commit f2526e9a165949f66e91e82f0d63aa7bb2567b4d.
+*/
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+#include "q2rtx_common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 17, std430) readonly buffer FrameUniform {
+    FrameState frame;
+};
+layout(set = 0, binding = 19, rgba16f) uniform image2D g_normal_roughness;
+layout(set = 0, binding = 20, rgba32f) uniform image2D g_position_depth;
+layout(set = 0, binding = 22, rgba16f) uniform image2D g_motion;
+layout(set = 0, binding = 23, rgba16f) uniform image2D current_direct;
+layout(set = 0, binding = 24, rgba16f) uniform image2D current_indirect;
+layout(set = 0, binding = 25, rgba16f) uniform image2D current_specular;
+layout(set = 0, binding = 26, rgba16f) uniform image2D history_direct;
+layout(set = 0, binding = 27, rgba16f) uniform image2D history_indirect;
+layout(set = 0, binding = 28, rgba16f) uniform image2D history_specular;
+layout(set = 0, binding = 29, rgba16f) uniform image2D history_moments;
+layout(set = 0, binding = 30, rgba16f) uniform image2D filtered_direct;
+layout(set = 0, binding = 31, rgba16f) uniform image2D filtered_indirect;
+layout(set = 0, binding = 32, rgba16f) uniform image2D filtered_specular;
+layout(set = 0, binding = 33, rgba16f) uniform image2D current_moments;
+
+void main()
+{
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = imageSize(current_direct);
+    if (any(greaterThanEqual(pixel, size))) return;
+
+    vec4 position_depth = imageLoad(g_position_depth, pixel);
+    bool sky = position_depth.w >= frame.projection.w;
+    float view_depth = sky ? -1.0 :
+        dot(position_depth.xyz - frame.origin.xyz, frame.forward.xyz);
+    if (sky) {
+        imageStore(filtered_direct, pixel, vec4(0.0));
+        imageStore(filtered_indirect, pixel, vec4(0.0));
+        imageStore(filtered_specular, pixel, vec4(vec3(0.0), 1.0));
+        imageStore(current_moments, pixel, vec4(0.0, 0.0, 1.0, view_depth));
+        return;
+    }
+
+    vec3 direct = imageLoad(current_direct, pixel).rgb;
+    vec3 indirect = imageLoad(current_indirect, pixel).rgb;
+    vec3 specular = imageLoad(current_specular, pixel).rgb;
+
+    /* Q2RTX asvgf_lf.comp:deflicker_image limits a sparse LF outlier to twice
+     * the mean of its eight neighbours before the wider bilateral filter. */
+    vec4 center_normal_roughness = imageLoad(g_normal_roughness, pixel);
+    vec3 center_normal = safe_normalize(center_normal_roughness.xyz);
+    float indirect_neighbor_luminance = 0.0;
+    float indirect_neighbor_count = 0.0;
+    for (int y = -1; y <= 1; ++y) {
+        for (int x = -1; x <= 1; ++x) {
+            if (x == 0 && y == 0) continue;
+            ivec2 p = clamp(pixel + ivec2(x, y), ivec2(0), size - ivec2(1));
+            indirect_neighbor_luminance +=
+                luminance(imageLoad(current_indirect, p).rgb);
+            indirect_neighbor_count += 1.0;
+        }
+    }
+    float indirect_luminance = luminance(indirect);
+    float maximum_indirect_luminance = indirect_neighbor_count > 0.0 ?
+        indirect_neighbor_luminance * 2.0 / indirect_neighbor_count : 0.0;
+    if (indirect_luminance > maximum_indirect_luminance)
+        indirect *= maximum_indirect_luminance /
+            max(indirect_luminance, 1e-6);
+
+    /* 3x3 spatial moments of Q2RTX's HF/direct channel. */
+    vec2 spatial_moments = vec2(0.0);
+    float spatial_weight = 0.0;
+    for (int y = -1; y <= 1; ++y) {
+        for (int x = -1; x <= 1; ++x) {
+            ivec2 p = pixel + ivec2(x, y);
+            if (any(lessThan(p, ivec2(0))) ||
+                any(greaterThanEqual(p, size))) continue;
+            vec4 sample_position_depth = imageLoad(g_position_depth, p);
+            if (sample_position_depth.w >= frame.projection.w) continue;
+            if (abs(sample_position_depth.w - position_depth.w) >
+                max(0.3, 0.1 * abs(position_depth.w))) continue;
+            vec3 sample_normal = safe_normalize(
+                imageLoad(g_normal_roughness, p).xyz);
+            float weight = pow(max(0.0,
+                dot(sample_normal, center_normal)), 128.0);
+            float lum = luminance(imageLoad(current_direct, p).rgb);
+            spatial_moments += vec2(lum, lum * lum) * weight;
+            spatial_weight += weight;
+        }
+    }
+    if (spatial_weight > 0.0) {
+        spatial_moments /= spatial_weight;
+    } else {
+        float lum = luminance(direct);
+        spatial_moments = vec2(lum, lum * lum);
+    }
+
+    /* Bilinear history reprojection with per-tap depth validation. The
+     * expected previous view depth of this frame's surface is compared with
+     * the view depth stored alongside the previous frame's moments, which
+     * stays valid under camera motion, unlike comparing raw hit distances. */
+    vec2 jitter_delta =
+        (frame.temporal_values.xy - frame.temporal_values.zw) / vec2(size);
+    vec2 motion = imageLoad(g_motion, pixel).xy;
+    vec2 previous_uv = (vec2(pixel) + vec2(0.5)) / vec2(size) +
+        motion + jitter_delta;
+    vec2 previous_position = previous_uv * vec2(size) - vec2(0.5);
+    vec2 base = floor(previous_position);
+    vec2 subpixel = previous_position - base;
+    float expected_previous_depth = dot(
+        position_depth.xyz - frame.previous_origin.xyz,
+        frame.previous_forward.xyz);
+
+    vec3 temporal_direct = vec3(0.0);
+    vec3 temporal_indirect = vec3(0.0);
+    vec4 temporal_specular = vec4(0.0);
+    vec4 temporal_moments = vec4(0.0);
+    float temporal_weight_diffuse = 0.0;
+    float temporal_weight_specular = 0.0;
+    if (frame.temporal_control.y == 0u) {
+        const ivec2 offsets[4] = ivec2[4](ivec2(0, 0), ivec2(1, 0),
+                                          ivec2(0, 1), ivec2(1, 1));
+        vec4 tap_weights = vec4(
+            (1.0 - subpixel.x) * (1.0 - subpixel.y),
+            subpixel.x * (1.0 - subpixel.y),
+            (1.0 - subpixel.x) * subpixel.y,
+            subpixel.x * subpixel.y);
+        for (int tap = 0; tap < 4; ++tap) {
+            ivec2 p = ivec2(base) + offsets[tap];
+            if (any(lessThan(p, ivec2(0))) ||
+                any(greaterThanEqual(p, size))) continue;
+            vec4 prior_moments = imageLoad(history_moments, p);
+            float depth_distance = abs(expected_previous_depth -
+                                       prior_moments.w) /
+                max(abs(expected_previous_depth), 1.0);
+            if (prior_moments.w < 0.0 || depth_distance >= 0.1) continue;
+            vec4 prior_direct = imageLoad(history_direct, p);
+            vec4 prior_indirect = imageLoad(history_indirect, p);
+            vec3 prior_normal = decode_history_normal(
+                vec2(prior_direct.a, prior_indirect.a));
+            float normal_alignment = max(0.0,
+                dot(center_normal, prior_normal));
+            if (normal_alignment <= 0.5) continue;
+            float diffuse_weight = tap_weights[tap] * normal_alignment;
+            float shininess = clamp(
+                2.0 / max(1e-4,
+                    square(square(center_normal_roughness.w))) - 2.0,
+                0.0, 32.0);
+            float specular_weight = tap_weights[tap] *
+                pow(normal_alignment, shininess);
+
+            temporal_direct += prior_direct.rgb * diffuse_weight;
+            temporal_indirect += prior_indirect.rgb * diffuse_weight;
+            temporal_moments += prior_moments * diffuse_weight;
+            temporal_weight_diffuse += diffuse_weight;
+            temporal_specular += imageLoad(history_specular, p) *
+                specular_weight;
+            temporal_weight_specular += specular_weight;
+        }
+    }
+
+    vec3 out_direct;
+    vec3 out_indirect;
+    vec3 out_specular;
+    float out_specular_history;
+    vec2 out_moments;
+    float out_history_length;
+    if (temporal_weight_diffuse > 1e-6) {
+        float normalize_weight = 1.0 / temporal_weight_diffuse;
+        temporal_direct *= normalize_weight;
+        temporal_indirect *= normalize_weight;
+        temporal_moments *= normalize_weight;
+
+        float history_length = min(temporal_moments.z + 1.0, 256.0);
+        float alpha_direct = max(0.02, 1.0 / history_length);
+        float alpha_indirect = max(0.01, 1.0 / history_length);
+        float alpha_moments = max(0.01, 1.0 / history_length);
+        out_direct = mix(temporal_direct, direct, alpha_direct);
+        out_indirect = mix(temporal_indirect, indirect, alpha_indirect);
+        float lum = luminance(direct);
+        out_moments = mix(temporal_moments.xy,
+                          vec2(lum, lum * lum), alpha_moments);
+        out_history_length = history_length;
+    } else {
+        out_direct = direct;
+        out_indirect = indirect;
+        out_moments = spatial_moments;
+        out_history_length = 1.0;
+    }
+
+    if (temporal_weight_specular > 1e-6) {
+        temporal_specular /= temporal_weight_specular;
+        float motion_pixels = length(motion * vec2(size));
+        float antilag_specular = clamp(
+            motion_pixels * 0.004, 0.0, 1.0);
+        float specular_history = min(temporal_specular.a *
+            pow(1.0 - antilag_specular, 10.0) + 1.0, 256.0);
+        float alpha_specular = max(0.01, 1.0 / specular_history);
+        alpha_specular = mix(alpha_specular, 1.0, antilag_specular);
+        out_specular = mix(
+            temporal_specular.rgb, specular, alpha_specular);
+        out_specular_history = specular_history;
+    } else {
+        out_specular = specular;
+        out_specular_history = 1.0;
+    }
+
+    imageStore(filtered_direct, pixel, vec4(out_direct, out_moments.x));
+    imageStore(filtered_indirect, pixel, vec4(out_indirect, out_moments.y));
+    imageStore(filtered_specular, pixel,
+               vec4(out_specular, out_specular_history));
+    imageStore(current_moments, pixel,
+               vec4(out_moments, out_history_length, view_depth));
+}

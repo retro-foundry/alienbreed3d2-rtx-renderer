@@ -1,0 +1,201 @@
+#define SDL_MAIN_HANDLED
+#include <math.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "renderer_vulkan_rtx_scene.h"
+#include "renderer_vulkan_rtx_lights.h"
+#include "renderer_vulkan_rtx_lighting.h"
+
+static int nearly_equal(float left, float right)
+{
+    return fabsf(left - right) < 0.0001f;
+}
+
+static float packed_float(const uint32_t *word)
+{
+    float value;
+
+    memcpy(&value, word, sizeof(value));
+    return value;
+}
+
+int main(void)
+{
+    static uint8_t material_bytes[7680];
+    SceneVertex wall_vertices[6] = {
+        {{0, 0, 0}, 0, 0, 300, 300, 300},
+        {{64, 0, 0}, 64, 0, 310, 310, 310},
+        {{64, 128, 0}, 64, 128, 331, 331, 331},
+        {{0, 0, 0}, 0, 0, 300, 300, 300},
+        {{64, 128, 0}, 64, 128, 331, 331, 331},
+        {{0, 128, 0}, 0, 128, 320, 320, 320}
+    };
+    SceneMeshSurface surface = {0};
+    SceneCommand command = {0};
+    SceneFrame frame = {0};
+    RendererVulkanRtxCpuScene scene = {0};
+    char error[256] = {0};
+    int found_top = 0;
+    int found_bottom = 0;
+
+    surface.geometry.vertices = wall_vertices;
+    surface.geometry.vertex_count = 6u;
+    surface.geometry.topology = SCENE_GEOMETRY_TOPOLOGY_TRIANGLE_LIST;
+    surface.geometry.primitive = SCENE_GEOMETRY_PRIMITIVE_WALL;
+    surface.geometry.texture_window.u_period = 64u;
+    surface.geometry.texture_window.v_period = 128u;
+    surface.material.source = SCENE_MATERIAL_SOURCE_SHARED_WALL_TEXTURE;
+    surface.material.source_asset_id = 0u;
+    surface.material.source_bytes = material_bytes;
+    surface.material.source_byte_count = sizeof(material_bytes);
+    command.type = SCENE_COMMAND_GEOMETRY_INSTANCE;
+    command.data.geometry_instance.mesh.source_mesh_id = 1u;
+    command.data.geometry_instance.mesh.acceleration_class =
+        SCENE_ACCELERATION_CLASS_STATIC;
+    command.data.geometry_instance.mesh.surfaces = &surface;
+    command.data.geometry_instance.mesh.surface_count = 1u;
+    frame.commands = &command;
+    frame.count = 1u;
+    frame.capacity = 1u;
+    if (!renderer_vulkan_rtx_flatten_world(
+            &frame, 2u, &scene, error, sizeof(error))) {
+        fprintf(stderr, "RTX world flattening failed: %s\n", error);
+        return 1;
+    }
+    if (scene.vertex_count != 24u) {
+        fprintf(stderr, "RTX 2x wall produced %u vertices instead of 24\n",
+                scene.vertex_count);
+        renderer_vulkan_rtx_cpu_scene_destroy(&scene);
+        return 1;
+    }
+    for (uint32_t index = 0u; index < scene.vertex_count; ++index) {
+        const RendererVulkanRtxVertex *vertex = &scene.vertices[index];
+
+        if (!nearly_equal(vertex->position_padding, 0.0f)) {
+            fprintf(stderr,
+                    "RTX world conversion retained an authored-light input\n");
+            renderer_vulkan_rtx_cpu_scene_destroy(&scene);
+            return 1;
+        }
+        found_top |= nearly_equal(vertex->position_y, 0.0f);
+        found_bottom |= nearly_equal(vertex->position_y, -1.0f);
+    }
+    renderer_vulkan_rtx_cpu_scene_destroy(&scene);
+    if (!found_top || !found_bottom) {
+        fprintf(stderr,
+                "RTX world conversion did not retain source coordinates\n");
+        return 1;
+    }
+    {
+        const float albedo[3] = {0.25f, 0.5f, 1.0f};
+        const float direct[3] = {0.0f, 0.0f, 0.0f};
+        const float indirect[3] = {
+            3.14159265358979323846f,
+            3.14159265358979323846f,
+            3.14159265358979323846f
+        };
+        const float specular[3] = {0.1f, 0.1f, 0.1f};
+        float composed[3];
+
+        renderer_vulkan_rtx_compose_channels(
+            albedo, direct, indirect, specular, composed);
+        if (!nearly_equal(composed[0], 0.35f) ||
+            !nearly_equal(composed[1], 0.60f) ||
+            !nearly_equal(composed[2], 1.10f)) {
+            fprintf(stderr,
+                    "RTX PBR channel composition is inconsistent\n");
+            return 1;
+        }
+    }
+    {
+        uint8_t emissive_pixels[4u * 4u * 4u] = {0};
+        RendererVulkanRtxEmissiveInfo info = {0};
+        RendererVulkanRtxEmissiveInfo infos[
+            RENDERER_VULKAN_RTX_MATERIAL_LAYER_COUNT] = {0};
+        RendererVulkanRtxMaterialGpu materials[
+            RENDERER_VULKAN_RTX_MATERIAL_LAYER_COUNT] = {0};
+        RendererVulkanRtxVertex light_vertices[3] = {
+            {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 6u, 0u},
+            {1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 6u, 0u},
+            {0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 6u, 0u}
+        };
+        RendererVulkanRtxCpuScene light_scene = {
+            light_vertices, 3u
+        };
+        RendererVulkanRtxLightUpload upload = {0};
+
+        emissive_pixels[(1u * 4u + 1u) * 4u] = 255u;
+        emissive_pixels[(2u * 4u + 2u) * 4u] = 255u;
+        renderer_vulkan_rtx_extract_emissive_info(
+            emissive_pixels, 4u, 4u, &info);
+        if (!info.valid || !nearly_equal(info.minimum_u, 0.25f) ||
+            !nearly_equal(info.minimum_v, 0.25f) ||
+            !nearly_equal(info.maximum_u, 0.75f) ||
+            !nearly_equal(info.maximum_v, 0.75f) ||
+            !(info.average_radiance[0] > 0.49f &&
+              info.average_radiance[0] < 0.51f)) {
+            fprintf(stderr, "RTX Q2 emissive bounds extraction is inconsistent\n");
+            return 1;
+        }
+        infos[6] = info;
+        materials[6].flags = RENDERER_VULKAN_RTX_MATERIAL_FLAG_LIGHT;
+        materials[6].emissive_factor = 2.0f;
+        if (!renderer_vulkan_rtx_lights_build(
+                &light_scene, materials, infos, NULL, &upload,
+                error, sizeof(error)) ||
+            upload.light_count != 1u || upload.list_count != 1u ||
+            upload.list_index_count != 1u || upload.word_count != 24u ||
+            !nearly_equal(packed_float(
+                &upload.words[RENDERER_VULKAN_RTX_LIGHT_HEADER_WORDS]),
+                0.25f) ||
+            !(packed_float(
+                &upload.words[RENDERER_VULKAN_RTX_LIGHT_HEADER_WORDS + 12u]) >
+              0.99f)) {
+            fprintf(stderr, "RTX emissive polygon clipping/list failed: %s\n",
+                    error);
+            renderer_vulkan_rtx_lights_release(&upload);
+            return 1;
+        }
+        renderer_vulkan_rtx_lights_release(&upload);
+        {
+            const uint8_t visibility[2] = {
+                UINT8_C(1) << 0u,
+                (UINT8_C(1) << 0u) | (UINT8_C(1) << 1u)
+            };
+            SceneLighting lighting = {0};
+            size_t list_base;
+
+            for (uint32_t vertex = 0u; vertex < 3u; ++vertex) {
+                light_vertices[vertex].flags =
+                    2u << RENDERER_VULKAN_RTX_VERTEX_ZONE_SHIFT;
+            }
+            lighting.zone_count = 2u;
+            lighting.zone_potential_visibility = visibility;
+            lighting.zone_potential_visibility_stride = 1u;
+            if (!renderer_vulkan_rtx_lights_build(
+                    &light_scene, materials, infos, &lighting, &upload,
+                    error, sizeof(error)) ||
+                upload.list_count != 3u || upload.list_index_count != 2u) {
+                fprintf(stderr, "RTX source-PVST light lists failed: %s\n",
+                        error);
+                renderer_vulkan_rtx_lights_release(&upload);
+                return 1;
+            }
+            list_base = RENDERER_VULKAN_RTX_LIGHT_HEADER_WORDS +
+                (size_t)upload.light_count *
+                    RENDERER_VULKAN_RTX_LIGHT_WORDS;
+            if (upload.words[list_base] != 0u ||
+                upload.words[list_base + 1u] != 0u ||
+                upload.words[list_base + 2u] != 1u ||
+                upload.words[list_base + 3u] != 2u) {
+                fprintf(stderr,
+                        "RTX source-PVST light offsets are inconsistent\n");
+                renderer_vulkan_rtx_lights_release(&upload);
+                return 1;
+            }
+            renderer_vulkan_rtx_lights_release(&upload);
+        }
+    }
+    return 0;
+}

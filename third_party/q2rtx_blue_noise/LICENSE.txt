@@ -1,0 +1,12 @@
+To the extent possible under law, Christoph Peters has waived all copyright
+and related or neighboring rights to the files in this directory and its
+subdirectories. This work is published from Germany.
+
+The work is made available under the terms of the Creative Commons CC0 1.0
+Universal Public Domain Dedication:
+https://creativecommons.org/publicdomain/zero/1.0/
+
+The binary `blue_noise_256x256x512.r16` is the channel-separated R16 form of
+Q2RTX `blue_noise.pkz`, preserving the exact values and layer order loaded by
+Q2RTX `textures.c:load_blue_noise` at pinned commit
+f2526e9a165949f66e91e82f0d63aa7bb2567b4d.

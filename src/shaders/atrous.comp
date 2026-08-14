@@ -1,0 +1,233 @@
+/*
+Copyright (C) 2018 Christoph Schied
+Copyright (C) 2019, NVIDIA CORPORATION. All rights reserved.
+
+GPLv2-or-later adaptation of Q2RTX's ASVGF a-trous stages
+(asvgf_atrous.comp): a sparse, jittered 3x3 wavelet kernel whose weights
+combine depth, normal, and variance-scaled luminance differences. Moments are
+filtered alongside colors (carried in the alpha channels of the direct and
+indirect ping-pong images) so the luminance sigma tightens as the estimate
+converges. The first iteration's output feeds the diffuse temporal history;
+specular history feeds back unfiltered from the temporal stage.
+Upstream commit f2526e9a165949f66e91e82f0d63aa7bb2567b4d.
+*/
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+#include "q2rtx_common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+layout(push_constant) uniform FilterControl { uvec4 control; } filter_state;
+
+layout(set = 0, binding = 17, std430) readonly buffer FrameUniform {
+    FrameState frame;
+};
+layout(set = 0, binding = 19, rgba16f) uniform image2D g_normal_roughness;
+layout(set = 0, binding = 20, rgba32f) uniform image2D g_position_depth;
+layout(set = 0, binding = 23, rgba16f) uniform image2D current_direct;
+layout(set = 0, binding = 24, rgba16f) uniform image2D current_indirect;
+layout(set = 0, binding = 25, rgba16f) uniform image2D current_specular;
+layout(set = 0, binding = 26, rgba16f) uniform image2D history_direct;
+layout(set = 0, binding = 27, rgba16f) uniform image2D history_indirect;
+layout(set = 0, binding = 28, rgba16f) uniform image2D history_specular;
+layout(set = 0, binding = 29, rgba16f) uniform image2D history_moments;
+layout(set = 0, binding = 30, rgba16f) uniform image2D filtered_direct;
+layout(set = 0, binding = 31, rgba16f) uniform image2D filtered_indirect;
+layout(set = 0, binding = 32, rgba16f) uniform image2D filtered_specular;
+layout(set = 0, binding = 33, rgba16f) uniform image2D current_moments;
+layout(set = 0, binding = 36) uniform sampler2DArray blue_noise;
+
+/* Iterations with flt_atrous_spec (3) or more leave specular untouched;
+ * Q2RTX stops filtering the specular channel one iteration early because
+ * wide specular blurs smear reflection detail. */
+#define SPECULAR_ITERATIONS 3u
+
+vec4 load_direct(ivec2 pixel, bool filtered_source)
+{
+    return filtered_source ? imageLoad(filtered_direct, pixel) :
+                             imageLoad(current_direct, pixel);
+}
+
+vec4 load_indirect(ivec2 pixel, bool filtered_source)
+{
+    return filtered_source ? imageLoad(filtered_indirect, pixel) :
+                             imageLoad(current_indirect, pixel);
+}
+
+vec4 load_specular(ivec2 pixel, bool filtered_source)
+{
+    return filtered_source ? imageLoad(filtered_specular, pixel) :
+                             imageLoad(current_specular, pixel);
+}
+
+void main()
+{
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = imageSize(current_direct);
+    if (any(greaterThanEqual(pixel, size))) return;
+    uint iteration = filter_state.control.x;
+    int step_width = 1 << int(iteration);
+    bool filtered_source = (iteration & 1u) == 0u;
+
+    vec4 center_direct = load_direct(pixel, filtered_source);
+    vec4 center_indirect = load_indirect(pixel, filtered_source);
+    vec4 center_specular = load_specular(pixel, filtered_source);
+    vec2 center_moments = vec2(center_direct.a, center_indirect.a);
+    vec4 center_normal_roughness = imageLoad(g_normal_roughness, pixel);
+    vec3 center_normal = safe_normalize(center_normal_roughness.xyz);
+    float center_roughness = center_normal_roughness.w;
+    float center_depth = imageLoad(g_position_depth, pixel).w;
+    float history_length = imageLoad(current_moments, pixel).z;
+
+    /* Screen-space depth gradient so the depth weight tolerates sloped
+     * surfaces (Q2RTX stores this per pixel as motion.w). */
+    ivec2 right = min(pixel + ivec2(1, 0), size - ivec2(1));
+    ivec2 down = min(pixel + ivec2(0, 1), size - ivec2(1));
+    float depth_gradient = abs(imageLoad(g_position_depth, right).w -
+                               center_depth) +
+                           abs(imageLoad(g_position_depth, down).w -
+                               center_depth);
+    float inverse_gradient = 1.0 /
+        max(depth_gradient, abs(center_depth) * 1e-3 + 1e-2);
+
+    /* Variance-scaled luminance sensitivity (flt_atrous_lum_hf = 16). With
+     * no accumulated history the moments are too unreliable, so fall back
+     * to a depth-normal-guided blur exactly like Q2RTX does. */
+    float luminance_mean = 0.0;
+    float sigma_luminance = 0.0;
+    if (history_length > 1.0) {
+        luminance_mean = center_moments.x;
+        float variance = max(1e-8,
+            center_moments.y - center_moments.x * center_moments.x);
+        sigma_luminance = min(history_length, 16.0) / (2.0 * variance);
+    }
+
+    /* Reduce normal sensitivity while the lighting history is short
+     * (flt_atrous_normal_hf = 64). */
+    float normal_weight_scale = clamp(history_length / 8.0, 0.0, 1.0);
+    float normal_power = 64.0 * normal_weight_scale;
+    float specular_normal_power = clamp(
+        2.0 / max(1e-4, square(square(center_roughness))) - 2.0,
+        8.0, 1024.0) * normal_weight_scale;
+    float specular_width_scale = clamp(
+        center_roughness * 30.0 - float(iteration), 0.0, 1.0);
+    bool filter_specular = iteration < SPECULAR_ITERATIONS;
+
+    /* Jitter tap positions with blue noise to hide the sparse-kernel
+     * aliasing patterns. */
+    ivec2 jitter;
+    {
+        float jitter_x = blue_noise_filter_float(
+            blue_noise, pixel, frame.render_control.x,
+            frame.temporal_control.x, 0u);
+        float jitter_y = blue_noise_filter_float(
+            blue_noise, pixel, frame.render_control.x,
+            frame.temporal_control.x, 1u);
+        jitter = ivec2((vec2(jitter_x, jitter_y) - 0.5) *
+                       float(step_width));
+    }
+
+    const float wavelet_kernel[2][2] = float[2][2](
+        float[2](1.0, 0.5), float[2](0.5, 0.25));
+
+    vec3 sum_direct = center_direct.rgb;
+    vec3 sum_indirect = center_indirect.rgb;
+    vec3 sum_specular = center_specular.rgb;
+    vec2 sum_moments = center_moments;
+    float sum_weight_direct = 1.0;
+    float sum_weight_indirect = 1.0;
+    float sum_weight_specular = 1.0;
+
+    for (int y = -1; y <= 1; ++y) {
+        for (int x = -1; x <= 1; ++x) {
+            if (x == 0 && y == 0) continue;
+            ivec2 sample_pixel = pixel + ivec2(x, y) * step_width + jitter;
+            if (any(lessThan(sample_pixel, ivec2(0))) ||
+                any(greaterThanEqual(sample_pixel, size))) continue;
+
+            vec4 sample_normal_roughness =
+                imageLoad(g_normal_roughness, sample_pixel);
+            float sample_depth =
+                imageLoad(g_position_depth, sample_pixel).w;
+            float depth_distance = abs(center_depth - sample_depth) *
+                inverse_gradient * 0.5;
+            float base_weight = exp(-depth_distance / float(step_width)) *
+                wavelet_kernel[abs(x)][abs(y)];
+
+            vec4 sample_direct = load_direct(sample_pixel, filtered_source);
+            vec4 sample_indirect =
+                load_indirect(sample_pixel, filtered_source);
+            float sample_luminance =
+                luminance(sample_direct.rgb + sample_indirect.rgb);
+            float luminance_distance =
+                abs(luminance_mean - sample_luminance);
+            float direct_weight = base_weight * exp(
+                -luminance_distance * luminance_distance * sigma_luminance);
+
+            float normal_alignment = max(0.0,
+                dot(center_normal,
+                    safe_normalize(sample_normal_roughness.xyz)));
+            float indirect_weight = base_weight *
+                pow(normal_alignment, 8.0);
+            float specular_weight = direct_weight *
+                max(0.0, 1.0 - 10.0 * abs(sample_normal_roughness.w -
+                                          center_roughness)) *
+                specular_width_scale;
+            if (normal_power > 0.0) {
+                direct_weight *= pow(normal_alignment, normal_power);
+            }
+            if (specular_normal_power > 0.0) {
+                specular_weight *=
+                    pow(normal_alignment, specular_normal_power);
+            }
+
+            sum_direct += sample_direct.rgb * direct_weight;
+            sum_indirect += sample_indirect.rgb * indirect_weight;
+            sum_moments += vec2(sample_direct.a, sample_indirect.a) *
+                direct_weight;
+            sum_weight_direct += direct_weight;
+            sum_weight_indirect += indirect_weight;
+            if (filter_specular) {
+                sum_specular +=
+                    load_specular(sample_pixel, filtered_source).rgb *
+                    specular_weight;
+                sum_weight_specular += specular_weight;
+            }
+        }
+    }
+
+    vec3 result_direct = sum_direct / sum_weight_direct;
+    vec3 result_indirect = sum_indirect / sum_weight_indirect;
+    vec2 result_moments = sum_moments / sum_weight_direct;
+    vec3 result_specular = sum_specular / sum_weight_specular;
+
+    if (filtered_source) {
+        imageStore(current_direct, pixel,
+                   vec4(result_direct, result_moments.x));
+        imageStore(current_indirect, pixel,
+                   vec4(result_indirect, result_moments.y));
+        imageStore(current_specular, pixel,
+                   vec4(result_specular, luminance(result_specular)));
+    } else {
+        imageStore(filtered_direct, pixel,
+                   vec4(result_direct, result_moments.x));
+        imageStore(filtered_indirect, pixel,
+                   vec4(result_indirect, result_moments.y));
+        imageStore(filtered_specular, pixel,
+                   vec4(result_specular, luminance(result_specular)));
+    }
+
+    if (iteration == 0u) {
+        /* Q2RTX temporal feedback: the diffuse channels feed back after the
+         * first (narrowest) wavelet iteration, keeping the history sharp;
+         * specular and moments feed back straight from the temporal stage. */
+        vec2 history_normal = encode_history_normal(center_normal);
+        imageStore(history_direct, pixel,
+                   vec4(result_direct, history_normal.x));
+        imageStore(history_indirect, pixel,
+                   vec4(result_indirect, history_normal.y));
+        imageStore(history_specular, pixel, center_specular);
+        imageStore(history_moments, pixel,
+                   imageLoad(current_moments, pixel));
+    }
+}

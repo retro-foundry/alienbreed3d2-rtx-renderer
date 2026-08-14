@@ -1,0 +1,80 @@
+/*
+Copyright (C) 2018 Christoph Schied
+Copyright (C) 2019, NVIDIA CORPORATION. All rights reserved.
+
+GPLv2-or-later AB3D2 adaptation of Q2RTX primary visibility.
+Upstream commit f2526e9a165949f66e91e82f0d63aa7bb2567b4d.
+*/
+#version 460
+#extension GL_EXT_ray_tracing : require
+#extension GL_GOOGLE_include_directive : require
+
+#include "q2rtx_common.glsl"
+
+layout(set = 0, binding = 0) uniform accelerationStructureEXT scene_top_level;
+layout(set = 0, binding = 17, std430) readonly buffer FrameUniform {
+    FrameState frame;
+};
+layout(set = 0, binding = 18, rgba16f) uniform image2D g_albedo;
+layout(set = 0, binding = 19, rgba16f) uniform image2D g_normal_roughness;
+layout(set = 0, binding = 20, rgba32f) uniform image2D g_position_depth;
+layout(set = 0, binding = 21, rgba16f) uniform image2D g_properties;
+layout(set = 0, binding = 22, rgba16f) uniform image2D g_motion;
+layout(location = 0) rayPayloadEXT SurfacePayload payload;
+
+vec2 project_position(vec3 position, vec3 origin, vec3 forward,
+                      vec3 right, vec3 up)
+{
+    vec3 relative = position - origin;
+    float depth = dot(relative, forward);
+    if (depth <= 1e-4) return vec2(-4.0);
+    return vec2(dot(relative, right) / (depth * frame.projection.x),
+                -dot(relative, up) / (depth * frame.projection.y)) * 0.5 + 0.5;
+}
+
+void main()
+{
+    ivec2 pixel = ivec2(gl_LaunchIDEXT.xy);
+    vec2 size = vec2(gl_LaunchSizeEXT.xy);
+    /* Q2RTX primary visibility uses one frame-wide Halton displacement.
+     * Independent per-pixel jitter belongs to secondary sampling; applying it
+     * to primary rays destroys the coherent image TAAU needs to reconstruct. */
+    vec2 jitter = frame.temporal_values.xy;
+    vec2 sample_pixel = vec2(pixel) + vec2(0.5) + jitter;
+    vec3 direction = frame_primary_ray_direction(frame, sample_pixel);
+
+    payload.hit = 0u;
+    payload.ray_cone_width = frame_primary_half_cone_angle(frame, sample_pixel);
+    payload.ray_cone_distance = 0.0;
+    traceRayEXT(scene_top_level, gl_RayFlagsOpaqueEXT, 0xff,
+                0, 0, 0, frame.origin.xyz, frame.projection.z,
+                direction, frame.projection.w, 0);
+    if (payload.hit == 0u) {
+        imageStore(g_albedo, pixel, vec4(0.0));
+        imageStore(g_normal_roughness, pixel, vec4(0.0, 1.0, 0.0, 1.0));
+        imageStore(g_position_depth, pixel,
+                   vec4(frame.origin.xyz + direction * frame.projection.w,
+                        frame.projection.w));
+        imageStore(g_properties, pixel, vec4(0.0));
+        imageStore(g_motion, pixel, vec4(0.0));
+        return;
+    }
+    vec2 current_uv = (vec2(pixel) + vec2(0.5) + jitter) / size;
+    vec2 previous_uv = project_position(
+        payload.previous_position, frame.previous_origin.xyz,
+        frame.previous_forward.xyz, frame.previous_right.xyz,
+        frame.previous_up.xyz);
+    imageStore(g_albedo, pixel,
+               vec4(payload.albedo,
+                    float((payload.primitive_flags & VERTEX_ZONE_MASK) >>
+                          VERTEX_ZONE_SHIFT)));
+    imageStore(g_normal_roughness, pixel,
+               vec4(payload.normal, payload.roughness));
+    imageStore(g_position_depth, pixel,
+               vec4(payload.position, payload.distance));
+    imageStore(g_properties, pixel,
+               vec4(payload.emissive, payload.metalness));
+    imageStore(g_motion, pixel,
+               vec4(previous_uv - current_uv, payload.specular_factor,
+                    float(payload.primitive_flags & 0xffu)));
+}

@@ -1,0 +1,124 @@
+/*
+Copyright (C) 2019, NVIDIA CORPORATION. All rights reserved.
+
+GPLv2-or-later adaptation of Q2RTX's separated PBR composition before TAAU.
+Upstream commit f2526e9a165949f66e91e82f0d63aa7bb2567b4d.
+*/
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+#include "q2rtx_common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 10, std430) buffer DiagnosticCounters {
+    uint projectile_pixels;
+    uint view_weapon_pixels;
+    uint view_weapon_rgb_checksum;
+    uint indirect_ray_hits;
+    uint indirect_light_energy;
+    uint exposure_luminance;
+    uint direct_light_energy;
+    uint exposure_histogram[128];
+} diagnostics;
+layout(set = 0, binding = 17, std430) readonly buffer FrameUniform {
+    FrameState frame;
+};
+layout(set = 0, binding = 18, rgba16f) uniform image2D g_albedo;
+layout(set = 0, binding = 19, rgba16f) uniform image2D g_normal_roughness;
+layout(set = 0, binding = 20, rgba32f) uniform image2D g_position_depth;
+layout(set = 0, binding = 21, rgba16f) uniform image2D g_properties;
+layout(set = 0, binding = 29, rgba16f) uniform image2D history_moments;
+layout(set = 0, binding = 30, rgba16f) uniform image2D filtered_direct;
+layout(set = 0, binding = 31, rgba16f) uniform image2D filtered_indirect;
+layout(set = 0, binding = 32, rgba16f) uniform image2D filtered_specular;
+/* ASVGF has finished consuming current_moments before this stage. Reusing it
+ * avoids another full-resolution allocation while keeping composition and
+ * temporal reconstruction as distinct render-graph stages. */
+layout(set = 0, binding = 33, rgba16f) uniform image2D current_resolved;
+layout(set = 0, binding = 37) uniform sampler2D source_sky_backdrop;
+
+void main()
+{
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 render_size = imageSize(current_resolved);
+    if (any(greaterThanEqual(pixel, render_size))) return;
+
+    vec4 albedo_indirect = imageLoad(g_albedo, pixel);
+    vec4 normal_roughness = imageLoad(g_normal_roughness, pixel);
+    vec4 position_depth = imageLoad(g_position_depth, pixel);
+    vec4 properties = imageLoad(g_properties, pixel);
+    vec3 direct = imageLoad(filtered_direct, pixel).rgb;
+    vec3 indirect = imageLoad(filtered_indirect, pixel).rgb;
+    vec3 specular_demodulated = imageLoad(filtered_specular, pixel).rgb;
+    vec3 diffuse_albedo;
+    vec3 base_reflectivity;
+    get_reflectivity(albedo_indirect.rgb, properties.w,
+                     diffuse_albedo, base_reflectivity);
+    vec3 radiance = diffuse_albedo * ((direct + indirect) / M_PI) +
+        specular_demodulated * max(base_reflectivity, vec3(0.01)) +
+        properties.rgb;
+
+    uint debug_view = frame.temporal_control.z;
+    if (debug_view == 1u) radiance = albedo_indirect.rgb;
+    else if (debug_view == 2u)
+        radiance = normal_roughness.xyz * 0.5 + 0.5;
+    else if (debug_view == 3u) radiance = vec3(normal_roughness.w);
+    else if (debug_view == 4u) radiance = vec3(properties.w);
+    else if (debug_view == 5u) radiance = properties.rgb;
+    else if (debug_view == 6u) radiance = direct / M_PI;
+    else if (debug_view == 7u) radiance = indirect / M_PI;
+    else if (debug_view == 8u)
+        radiance = specular_demodulated *
+            max(base_reflectivity, vec3(0.01));
+    else if (debug_view == 9u) {
+        vec4 moments = imageLoad(history_moments, pixel);
+        radiance = vec3(max(0.0,
+            moments.y - moments.x * moments.x) * 4.0);
+    }
+    float view_depth = -1.0;
+    if (position_depth.w >= frame.projection.w && debug_view == 0u) {
+        if (frame.environment_control.x != 0u) {
+            vec2 sample_uv = (vec2(pixel) + vec2(0.5) +
+                frame.temporal_values.xy) / vec2(render_size);
+            /* newanims.s:Draw_SkyBackdrop: yaw*648/4096 columns. */
+            float scroll = atan(frame.forward.x, frame.forward.z) / M_PI;
+            radiance = texture(source_sky_backdrop,
+                vec2(fract(sample_uv.x + scroll), sample_uv.y)).rgb;
+        } else {
+            radiance = vec3(0.006, 0.009, 0.015);
+        }
+    } else if (position_depth.w < frame.projection.w) {
+        view_depth = dot(position_depth.xyz - frame.origin.xyz,
+                         frame.forward.xyz);
+    }
+    /* Q2RTX tone_mapping_histogram.comp: log2 luminance in [-24,+8],
+     * tent-filtered between adjacent bins with centre-weighted saliency. */
+    if ((pixel.x & 3) == 0 && (pixel.y & 3) == 0 && debug_view == 0u) {
+        float pixel_luminance = luminance(radiance);
+
+        if (pixel_luminance > 0.0) {
+            vec2 screen_position =
+                (vec2(pixel) + vec2(0.5)) / vec2(render_size);
+            float weight = clamp(
+                1.0 - length(screen_position - vec2(0.5)) * 1.5,
+                0.01, 1.0);
+            float normalized_log =
+                (log2(max(pixel_luminance, exp2(-24.0))) + 24.0) / 32.0;
+            float histogram_bin = clamp(
+                normalized_log * 128.0, 0.0, 127.0);
+            uint left_bin = uint(histogram_bin);
+            uint right_bin = left_bin + 1u;
+            float right_weight = fract(histogram_bin) * weight;
+            float left_weight = weight - right_weight;
+
+            atomicAdd(diagnostics.exposure_histogram[left_bin],
+                      uint(left_weight * 128.0));
+            if (right_bin < 128u)
+                atomicAdd(diagnostics.exposure_histogram[right_bin],
+                          uint(right_weight * 128.0));
+        }
+    }
+    imageStore(current_resolved, pixel,
+               vec4(q2rtx_pq_encode(radiance), view_depth));
+}

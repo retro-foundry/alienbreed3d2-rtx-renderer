@@ -1,0 +1,132 @@
+# Q2RTX-derived Vulkan renderer
+
+## Authority and selection
+
+The native RTX backend adapts the staged renderer architecture from NVIDIA
+Q2RTX commit `f2526e9a165949f66e91e82f0d63aa7bb2567b4d`. Original copyright
+headers are retained in adapted shaders. The combined native renderer is
+distributed under GPLv2; see `COPYING` and `THIRD_PARTY_NOTICES.md`.
+
+AB3D2's maintained Amiga source, assets, 50 Hz simulation, and interpolated
+renderer-neutral `SceneFrame` remain authoritative. No Quake BSP, gameplay,
+sun, physical-sky, or entity plumbing is used. `renderer=opengl` remains the
+desktop default and WebGL is unchanged. Explicit `renderer=rtx` either creates
+the Vulkan KHR ray-tracing backend or reports an initialization error; it never
+silently substitutes OpenGL.
+
+## Frame graph
+
+Each RTX presentation executes these ordered stages:
+
+1. Full-resolution primary visibility writes albedo, shading normal,
+   roughness, metalness, emissive, scene position/depth, motion, material and
+   primitive data.
+2. Like Q2RTX's single-GPU two-field dispatch, every output pixel receives a
+   fresh lighting sample each frame. Up to eight exact solid-angle candidates
+   are selected from the current source ZoneT PVST light list, then the chosen
+   emissive polygon is sampled in solid angle and visibility is traced for
+   direct diffuse/specular lighting.
+3. A diffuse bounce plus GGX-VNDF reflection ray produces low-frequency
+   indirect and specular channels. Every secondary surface performs the same
+   PVST-constrained emissive next-event estimate; emissive hits remain visible
+   directly. Water uses the same reflection/refraction path while retaining
+   source geometry, animation, and scroll.
+4. Temporal reprojection and four edge-aware a-trous passes filter direct,
+   indirect, and specular channels independently. Reprojection uses prior
+   depth and packed prior normals; direct filtering uses temporal luminance
+   moments, while sparse indirect uses Q2RTX's deflicker and wider
+   depth/normal-guided low-frequency weights.
+5. PBR composition applies diffuse irradiance to albedo once and adds
+   demodulated specular/emissive response. TAAU is followed by Q2RTX's
+   log-luminance histogram and Reinhard auto-exposure, then depth-aware bitmap
+   sprites, additive effects, the companion weapon, HUD, flavour text, and
+   transition text are composited.
+
+Camera cuts, output resizes, level/material changes, incompatible geometry,
+or internal-resolution changes invalidate temporal history. Timestamp-query
+feedback adjusts the internal extent between 50% and 100% toward
+`rtx_target_fps` (60 by default) while the output remains at desktop size.
+`rtx_debug_view` exposes every material and lighting channel plus variance.
+
+## Emissive-only lighting contract
+
+RTX world and vector lighting does not consume AB3D2's authored brightness.
+`SceneVertex.source_light_level`, the completed-frame brightness interpolation,
+and the `hires.s:donetalking`/`allinzone`/`whythehell` and
+`newanims.s:brightanim` controls remain authoritative for gameplay and the
+OpenGL parity renderer, but the RTX upload writes no irradiance value and its
+ray payload contains no authored-light channel.
+
+All traced direct, diffuse-bounce, reflection, and refraction radiance comes
+from emissive PBR textures and their authored material intensity. There is no
+ambient/L0 seed, analytic reconstruction of source lights, per-frame
+normalization, or source brightness multiplied into albedo. The AB3D2 sky
+remains a backdrop and does not illuminate the scene.
+
+## Materials and scene data
+
+`tools/build_native_rtx_materials.py` maps every supplied PBR sheet to its
+source wall/flat/override layer and emits a strict v7 manifest. Base RGB and
+emissive RGB are sRGB; base alpha is linear roughness; normal RGB and normal
+alpha/metalness are linear. Base, specular, normal-scale, emissive intensity,
+and material kind are explicit manifest values. Declared missing, malformed,
+or inconsistently packed files fail RTX initialization. Unauthored source
+materials receive decoded source albedo and neutral dielectric defaults.
+
+The three 2568x512 texture arrays cover the widest 4x Q2 override without the
+old 256x256/1024x512 downsample. Each material records the exact Q2 conversion
+extent (source width and height times four), has a complete mip chain and uses
+anisotropic filtering. Base and normal layers repeat that exact logical image.
+Emissive masks instead fill a complete normalized layer, so Vulkan mip
+generation cannot filter across fractional non-power-of-two repeats. The
+source-authored `floor_0101` light panel is decoded from the authoritative
+`floortile`, `newtexturemaps.pal`, and `256pal` assets into a complete-layer
+emissive mask. Other source materials without a declared emissive map remain
+non-emissive. Polygon lights retain Q2RTX's one-sided emission, preventing
+floor and ceiling lights from illuminating the sealed space behind them. Base
+and normal shader UVs and gradients address their logical tiles. Emissive shader
+UVs address the normalized full-layer mask, so its conventional Vulkan mip
+chain stays complete without changing the image's proportions on geometry.
+Primary and secondary hits therefore retain a Q2RTX-style ray-cone footprint
+without an artificially low mip or a distorted normal map. The renderer
+includes the exact CC0 256x256x512 R16 sequence loaded by Q2RTX
+`textures.c:load_blue_noise`, with its original pixel/frame/dimension
+addressing and without hashing it back into white noise.
+
+The Q2 comparison export is not uniformly scaled: its X/Z conversion is
+`7/24` of native renderer space, while its converted vertical axis is `7/12`
+of native renderer space. The exported map is consequently twice as tall
+relative to its width. The native RTX backend deliberately retains AB3D2's
+renderer/gameplay coordinate contract instead of applying a misleading global
+Q2 scale; only ray-origin and endpoint tolerances are calibrated to the native
+units. Uniform scene scale would not change an area emitter's solid angle in
+any case.
+
+Physical emitter polygons are extracted before presentation tessellation,
+clipped in repeating UV space to Q2RTX's nonblack emissive bounds, and assigned
+the scene-linear rectangle-average radiance. Source geometry carries its ZoneT
+zone through the G-buffer; per-zone light lists come from the authored PVST,
+with Q2RTX's eight-candidate partitioned solid-angle selection. This replaces
+the old camera-distance CDF, whole-wall emitters, and sealed-room light leakage.
+The AB3D2 sky is a backdrop, not a physical environment light.
+
+World and source vector vertices retain current and previous presentation
+positions for motion vectors. Topology-compatible scenes update the existing
+BLAS and retain the TLAS; material/light-only changes update buffers without
+rebuilding acceleration structures. Doors, lifts, water, 3D enemies and
+objects therefore receive and cast ray-traced light. Bitmap sprites, additive
+particles, the view weapon and UI intentionally remain in their existing
+depth-aware parity composition paths.
+
+## Validation
+
+Native tests cover settings, PBR sheet extraction/channel packing/factors,
+required-file metadata, tessellation endpoints/bounds/shared edges, exclusion
+of authored light from RTX vertices, emissive clipping/source-PVST lists, and
+PBR channel composition. The hidden RTX smoke runs all Levels A-P with real
+Vulkan shaders and checks secondary-ray intersections plus delivered,
+occludable emissive direct-light radiance in a PVST-visible fixture.
+Allocation/topology coverage is also exercised at 1x and 8x world
+tessellation. The Vulkan context probe verifies actual KHR
+support. The normal OpenGL all-level smoke and a fresh Emscripten build remain
+the compatibility gates for the default and Web renderers.
