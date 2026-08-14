@@ -246,7 +246,7 @@ int main(void)
         };
         RendererVulkanRtxLightUpload upload = {0};
         float full_light_radiance;
-        float fixed_importance_radiance;
+        float full_importance_radiance;
 
         emissive_pixels[(1u * 4u + 1u) * 4u] = 255u;
         emissive_pixels[(2u * 4u + 2u) * 4u] = 255u;
@@ -292,7 +292,7 @@ int main(void)
         }
         full_light_radiance = packed_float(
             &upload.words[RENDERER_VULKAN_RTX_LIGHT_HEADER_WORDS + 12u]);
-        fixed_importance_radiance = packed_float(
+        full_importance_radiance = packed_float(
             &upload.words[RENDERER_VULKAN_RTX_LIGHT_HEADER_WORDS + 3u]);
         renderer_vulkan_rtx_lights_release(&upload);
         for (uint32_t vertex = 0u; vertex < 3u; ++vertex) {
@@ -307,9 +307,13 @@ int main(void)
             !nearly_equal(packed_float(
                 &upload.words[RENDERER_VULKAN_RTX_LIGHT_HEADER_WORDS + 15u]),
                 0.75f) ||
+            /* Q2RTX light_lists.h scales the selection mass by the current
+             * light style, so a dimmed light must also become less likely
+             * to be selected. Holding importance at full brightness left
+             * radiance/pdf unbounded and produced fireflies. */
             !nearly_equal(packed_float(
                 &upload.words[RENDERER_VULKAN_RTX_LIGHT_HEADER_WORDS + 3u]),
-                fixed_importance_radiance)) {
+                full_importance_radiance * 0.25f)) {
             fprintf(stderr,
                     "RTX animated Gouraud did not modulate polygon light "
                     "(radiance=%f change=%f): %s\n",

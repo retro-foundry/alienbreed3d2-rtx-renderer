@@ -110,13 +110,19 @@ static int renderer_vulkan_rtx_light_append(
         light->position[2][axis] = c->position[axis];
         light->radiance[axis] = base_radiance[axis] * current_scale;
     }
-    /* Keep Q2RTX's light-selection PDF independent of the authored
-     * animation. Otherwise dividing by a dimmer light's lower selection
-     * probability cancels the intended intensity change at one sample/pixel. */
+    /* Q2RTX light_lists.h scales the selection mass by the CURRENT light
+     * style (`light_lum *= light.light_style_scale`), so the per-sample
+     * contribution radiance/pdf stays bounded while animation expresses
+     * itself through selection frequency. Keeping the PDF at the unscaled
+     * base radiance instead meant a light pulsing N times brighter kept its
+     * old selection probability and multiplied each rare pick by N -
+     * exactly the fireflies seen around bright animated lights in dark
+     * rooms. The single-light-per-zone case keeps instant animation
+     * response either way because its selection probability is 1. */
     light->importance_radiance =
-        base_radiance[0] * 0.2126f +
-        base_radiance[1] * 0.7152f +
-        base_radiance[2] * 0.0722f;
+        (base_radiance[0] * 0.2126f +
+         base_radiance[1] * 0.7152f +
+         base_radiance[2] * 0.0722f) * current_scale;
     light->source_change = fabsf(current_scale - previous_scale);
     light->zone_index = zone_index;
     return 1;

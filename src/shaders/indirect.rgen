@@ -79,7 +79,8 @@ vec3 sample_bounce_irradiance(vec3 position, vec3 normal, uint zone_index,
 }
 
 vec3 surface_radiance(SurfacePayload surface, vec3 direction_to_previous,
-                      vec3 light_rng, inout float source_change)
+                      float analytic_emissive_weight, vec3 light_rng,
+                      inout float source_change)
 {
     vec3 diffuse_albedo;
     vec3 f0;
@@ -106,7 +107,19 @@ vec3 surface_radiance(SurfacePayload surface, vec3 direction_to_previous,
         uint(clamp(ceil(luminance(source_radiance) * 256.0),
                    0.0, 4096.0)));
     irradiance += vec3(source_irradiance);
-    return surface.emissive + diffuse_albedo * irradiance / M_PI;
+    /* Q2RTX indirect_lighting.rgen `is_analytic_light`: emission of light
+     * polygons is excluded on diffuse bounce rays because next-event
+     * estimation at this very vertex already integrates them; adding both
+     * double counts, and a lone hemisphere ray landing on a bright panel
+     * deposits its whole emission into one pixel - the fireflies seen with
+     * bright lights over dark rooms. Specular rays instead blend against
+     * the direct-lighting specular weight so mirror reflections of lights
+     * survive on smooth surfaces. */
+    vec3 emissive = surface.emissive;
+    if ((surface.material_flags & MATERIAL_FLAG_LIGHT) != 0u) {
+        emissive *= analytic_emissive_weight;
+    }
+    return emissive + diffuse_albedo * irradiance / M_PI;
 }
 
 void main()
@@ -146,7 +159,7 @@ void main()
         /* Q2RTX indirect_lighting.rgen performs next-event light sampling at
          * the diffuse hit.  The cosine-primary sample represents outgoing
          * bounce radiance, stored here as irradiance for final composition. */
-        vec3 bounce = surface_radiance(payload, -diffuse_direction, vec3(
+        vec3 bounce = surface_radiance(payload, -diffuse_direction, 0.0, vec3(
             blue_noise_float(blue_noise, pixel, frame.render_control.x,
                              frame.temporal_control.x, 13u),
             blue_noise_float(blue_noise, pixel, frame.render_control.x,
@@ -182,7 +195,9 @@ void main()
             f0, max(dot(view, normalize(view + specular_direction)), 0.0),
             motion.z);
         reflected_specular = surface_radiance(
-            payload, -specular_direction, vec3(
+            payload, -specular_direction,
+            1.0 - direct_specular_weight_for_roughness(normal_roughness.w),
+            vec3(
                 blue_noise_float(blue_noise, pixel, frame.render_control.x,
                                  frame.temporal_control.x, 22u),
                 blue_noise_float(blue_noise, pixel, frame.render_control.x,
@@ -208,7 +223,10 @@ void main()
                 float fresnel = 0.02 + 0.98 *
                     pow(1.0 - max(dot(view, normal), 0.0), 5.0);
                 reflected_specular = mix(
-                    surface_radiance(payload, -refracted, vec3(
+                    surface_radiance(payload, -refracted,
+                        1.0 - direct_specular_weight_for_roughness(
+                            normal_roughness.w),
+                        vec3(
                         blue_noise_float(
                             blue_noise, pixel, frame.render_control.x,
                             frame.temporal_control.x, 31u),
