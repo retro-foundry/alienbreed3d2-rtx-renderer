@@ -276,8 +276,9 @@ int main(void)
                 &light_scene, materials, infos, NULL, &light_history, &upload,
                 error, sizeof(error)) ||
             upload.light_count != 1u || upload.list_count != 1u ||
-            upload.list_index_count != 1u || upload.word_count != 24u ||
+            upload.list_index_count != 1u || upload.word_count != 28u ||
             upload.stats_slot_count != 1u || upload.words[2] != 1u ||
+            upload.max_partition_count != 1u || upload.words[4] != 1u ||
             upload.words[RENDERER_VULKAN_RTX_LIGHT_HEADER_WORDS + 7u] != 0u ||
             !nearly_equal(packed_float(
                 &upload.words[RENDERER_VULKAN_RTX_LIGHT_HEADER_WORDS]),
@@ -396,6 +397,44 @@ int main(void)
             fprintf(stderr, "RTX Q2 light visibility prior is inconsistent\n");
             renderer_vulkan_rtx_light_history_release(&light_history);
             return 1;
+        }
+        {
+            RendererVulkanRtxVertex partition_vertices[17u * 3u];
+            uint32_t partition_identities[17u * 3u];
+            RendererVulkanRtxCpuScene partition_scene = {
+                .vertices = partition_vertices,
+                .vertex_count = 17u * 3u,
+                .vertex_identities = partition_identities
+            };
+            RendererVulkanRtxLightHistory partition_history = {0};
+
+            for (uint32_t triangle = 0u; triangle < 17u; ++triangle) {
+                for (uint32_t vertex = 0u; vertex < 3u; ++vertex) {
+                    partition_vertices[triangle * 3u + vertex] =
+                        light_vertices[vertex];
+                    partition_vertices[triangle * 3u + vertex].position_x +=
+                        (float)triangle * 2.0f;
+                    partition_identities[triangle * 3u + vertex] =
+                        100u + triangle;
+                }
+            }
+            if (!renderer_vulkan_rtx_lights_build(
+                    &partition_scene, materials, infos, NULL,
+                    &partition_history, &upload, error, sizeof(error)) ||
+                upload.light_count != 17u ||
+                upload.stats_slot_count != 17u ||
+                upload.max_partition_count != 2u ||
+                upload.words[4] != 2u) {
+                fprintf(stderr,
+                        "RTX large-list partition metadata is inconsistent: %s\n",
+                        error);
+                renderer_vulkan_rtx_lights_release(&upload);
+                renderer_vulkan_rtx_light_history_release(&partition_history);
+                renderer_vulkan_rtx_light_history_release(&light_history);
+                return 1;
+            }
+            renderer_vulkan_rtx_lights_release(&upload);
+            renderer_vulkan_rtx_light_history_release(&partition_history);
         }
         renderer_vulkan_rtx_light_history_release(&light_history);
     }

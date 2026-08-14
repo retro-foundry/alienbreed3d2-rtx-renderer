@@ -8,8 +8,9 @@
 #include "renderer_vulkan_rtx_scene.h"
 
 enum {
-    RENDERER_VULKAN_RTX_LIGHT_HEADER_WORDS = 4,
-    RENDERER_VULKAN_RTX_LIGHT_WORDS = 16
+    RENDERER_VULKAN_RTX_LIGHT_HEADER_WORDS = 8,
+    RENDERER_VULKAN_RTX_LIGHT_WORDS = 16,
+    RENDERER_VULKAN_RTX_LIGHT_CANDIDATE_COUNT = 16
 };
 
 typedef struct {
@@ -19,6 +20,7 @@ typedef struct {
     uint32_t list_count;
     uint32_t list_index_count;
     uint32_t stats_slot_count;
+    uint32_t max_partition_count;
     uint64_t identity_generation;
 } RendererVulkanRtxLightUpload;
 

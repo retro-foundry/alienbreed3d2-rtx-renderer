@@ -25,8 +25,11 @@ Each RTX presentation executes these ordered stages:
    fresh lighting sample each frame. Up to sixteen exact solid-angle candidates
    are selected from the current source ZoneT PVST light list. Q2RTX's
    `pt_light_stats` visibility prior reshapes their mass from the preceding
-   frame's shadow hit/miss counts before the chosen emissive polygon is sampled
-   in solid angle and traced for direct diffuse/specular lighting.
+   frame's shadow hit/miss counts. Because AB3D2's lists are much longer than
+   Q2RTX's, the same prior first selects a sixteen-light partition and then a
+   light within it. Both probabilities enter the PDF before the chosen emissive
+   polygon is sampled in solid angle and traced for direct diffuse/specular
+   lighting.
 3. A diffuse bounce plus GGX-VNDF reflection ray produces low-frequency
    indirect and specular channels. Every secondary surface performs the same
    PVST-constrained emissive next-event estimate; emissive hits remain visible
@@ -151,12 +154,19 @@ zone through the G-buffer; per-zone light lists come from the authored PVST,
 with sixteen-candidate partitioned solid-angle selection. Each clipped emitter
 also receives a persistent CPU slot derived from source-instance identity,
 source triangle, UV repeat, and clipped fan triangle. Three rotating GPU buffers
-record Q2RTX's six normal-direction buckets per PVST list and emitter slot:
-offset zero is a visible shadow ray and offset one is blocked. The preceding
-frame's hit ratio scales candidate mass with Q2RTX's exact 0.1 floor; a candidate
-with no observations retains full mass. Position and animated-light changes do
-not disturb identity, while incompatible geometry, UV, material, or PVST layout
-changes reset all three buffers rather than attaching history to another light.
+record Q2RTX's six normal-direction buckets per PVST list and emitter slot,
+plus corresponding buckets for every sixteen-light partition: offset zero is a
+visible shadow ray and offset one is blocked. Q2RTX can select its normally
+short light-list partition uniformly; Level A's global AB3D2 list instead has
+88 partitions, so doing that first left its full multiplier untouched even
+when every candidate inside the chosen partition received the same blocked
+factor. The port now selects partitions from their preceding-frame hit ratio,
+then applies the original per-light prior inside the selected partition. Both
+selection probabilities are divided out by the estimator. Q2RTX's exact 0.1
+floor remains at both levels, and an unobserved entry retains full mass.
+Position and animated-light changes do not disturb identity, while incompatible
+geometry, UV, material, or PVST layout changes reset all three buffers rather
+than attaching history to another light.
 This replaces the old camera-distance CDF, whole-wall emitters, and sealed-room
 light leakage without biasing the radiance/PDF estimator.
 The AB3D2 sky is a backdrop, not a physical environment light.
@@ -177,7 +187,8 @@ secondary authored-light conversion, primary-emissive isolation, and PBR
 composition; emissive clipping/source-PVST lists; emitter importance tracking
 proportional animated radiance; persistent emitter identity across position and
 brightness animation; the Q2RTX unseen/hit/miss visibility factor and its 0.1
-floor; animated current/prior surface and polygon-light linkage; temporal
+floor; large-list partition metadata; GPU proof that direct and secondary
+shadow rays consume both partition and per-light history; animated current/prior surface and polygon-light linkage; temporal
 response; and PBR channel
 composition. The hidden RTX smoke
 runs all Levels A-P with freshly rebuilt Vulkan shaders and checks

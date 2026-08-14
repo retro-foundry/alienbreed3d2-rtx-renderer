@@ -32,10 +32,13 @@ history instead of being held behind converged static-light history.
 
 Emissive next-event selection includes Q2RTX's `pt_light_stats` visibility
 prior. Stable source-derived emitter slots feed three rotating GPU hit/miss
-buffers with six surface-normal buckets per PVST list. Blocked candidates are
-therefore sampled less often on later frames, including at secondary hits beyond
-a light's line of sight, while Q2RTX's 0.1 probability floor preserves an
-unbiased path and recovery when visibility changes.
+buffers with six surface-normal buckets per PVST list. AB3D2's much longer
+lists also retain hit/miss history for each sixteen-light partition; applying
+the prior before partition selection prevents a mostly blocked partition from
+keeping its former 9--88x uniform-selection multiplier. Blocked candidates and
+partitions are therefore sampled less often on later frames, including at
+secondary hits beyond a light's line of sight. Both probabilities enter the
+sample PDF, while Q2RTX's 0.1 floor preserves recovery when visibility changes.
 
 Add this repository as a subdirectory and call `ab3d2_attach_rtx_renderer`:
 

@@ -20,6 +20,9 @@ layout(set = 0, binding = 10, std430) buffer DiagnosticCounters {
     uint exposure_luminance;
     uint direct_light_energy;
     uint source_gouraud_energy;
+    uint light_shadow_samples;
+    uint partition_guided_samples;
+    uint light_guided_samples;
 } diagnostics;
 layout(set = 0, binding = 17, std430) readonly buffer FrameUniform {
     FrameState frame;

@@ -26,6 +26,9 @@ layout(set = 0, binding = 10, std430) buffer DiagnosticCounters {
     uint exposure_luminance;
     uint direct_light_energy;
     uint source_gouraud_energy;
+    uint light_shadow_samples;
+    uint partition_guided_samples;
+    uint light_guided_samples;
 } diagnostics;
 layout(set = 0, binding = 17, std430) readonly buffer FrameUniform {
     FrameState frame;
@@ -72,6 +75,13 @@ vec3 sample_bounce_irradiance(vec3 position, vec3 normal, uint zone_index,
             record_emissive_light_visibility(
                 light, normal, frame.temporal_control.x,
                 shadow_visible != 0u);
+            if (frame.environment_control.y != 0u) {
+                atomicAdd(diagnostics.light_shadow_samples, 1u);
+                if (light.partition_visibility_factor < 0.999)
+                    atomicAdd(diagnostics.partition_guided_samples, 1u);
+                if (light.light_visibility_factor < 0.999)
+                    atomicAdd(diagnostics.light_guided_samples, 1u);
+            }
             if (shadow_visible != 0u) {
                 source_change = max(source_change, light.source_change);
                 return light.weighted_radiance * cosine;

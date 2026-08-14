@@ -522,6 +522,7 @@ int renderer_vulkan_rtx_lights_build(
     uint32_t list_count = 1u;
     uint32_t pvs_list_count = 0u;
     uint32_t list_index_count = 0u;
+    uint32_t max_partition_count = 0u;
     size_t raw_word_count;
     size_t word_count;
     uint32_t *words = NULL;
@@ -627,6 +628,14 @@ int renderer_vulkan_rtx_lights_build(
                 error, error_size, "Vulkan RTX light-list count overflowed");
             goto done;
         }
+        {
+            uint32_t partition_count =
+                count / RENDERER_VULKAN_RTX_LIGHT_CANDIDATE_COUNT +
+                (count % RENDERER_VULKAN_RTX_LIGHT_CANDIDATE_COUNT != 0u);
+
+            if (partition_count > max_partition_count)
+                max_partition_count = partition_count;
+        }
         list_index_count += count;
     }
     list_offsets[list_count] = list_index_count;
@@ -688,6 +697,7 @@ int renderer_vulkan_rtx_lights_build(
      * CPU callers retain list_index_count in RendererVulkanRtxLightUpload. */
     words[2] = history->next_slot;
     words[3] = pvs_list_count;
+    words[4] = max_partition_count;
     for (uint32_t index = 0u; index < build.light_count; ++index) {
         const RendererVulkanRtxLight *light = &build.lights[index];
         size_t base = RENDERER_VULKAN_RTX_LIGHT_HEADER_WORDS +
@@ -727,6 +737,7 @@ int renderer_vulkan_rtx_lights_build(
     out_upload->list_count = list_count;
     out_upload->list_index_count = list_index_count;
     out_upload->stats_slot_count = history->next_slot;
+    out_upload->max_partition_count = max_partition_count;
     out_upload->identity_generation = history->generation;
     words = NULL;
     success = 1;
