@@ -29,6 +29,7 @@ typedef struct {
 typedef struct {
     float position[3][3];
     float radiance[3];
+    float importance_radiance;
     float source_change;
     uint16_t zone_index;
 } RendererVulkanRtxLight;
@@ -109,6 +110,13 @@ static int renderer_vulkan_rtx_light_append(
         light->position[2][axis] = c->position[axis];
         light->radiance[axis] = base_radiance[axis] * current_scale;
     }
+    /* Keep Q2RTX's light-selection PDF independent of the authored
+     * animation. Otherwise dividing by a dimmer light's lower selection
+     * probability cancels the intended intensity change at one sample/pixel. */
+    light->importance_radiance =
+        base_radiance[0] * 0.2126f +
+        base_radiance[1] * 0.7152f +
+        base_radiance[2] * 0.0722f;
     light->source_change = fabsf(current_scale - previous_scale);
     light->zone_index = zone_index;
     return 1;
@@ -423,6 +431,8 @@ int renderer_vulkan_rtx_lights_build(
                     light->position[vertex][axis]);
             }
         }
+        renderer_vulkan_rtx_light_store_float(
+            &words[base + 3u], light->importance_radiance);
         for (uint32_t axis = 0u; axis < 3u; ++axis) {
             renderer_vulkan_rtx_light_store_float(
                 &words[base + 12u + axis], light->radiance[axis]);

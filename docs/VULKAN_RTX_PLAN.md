@@ -74,8 +74,10 @@ surface without becoming a general primary ambient term.
 
 Emissive PBR polygons remain the only physical direct lights and retain traced
 visibility. Their radiance is multiplied by the triangle-average interpolated
-Gouraud scalar before Q2RTX light selection, so the same authored animation
-changes the illumination they emit. The Gouraud field is not converted into a
+Gouraud scalar, so the same authored animation changes the illumination they
+emit. Candidate importance retains the unmodulated material radiance; changing
+the selection PDF with the animation would cancel the intensity change when
+the sampled result is divided by that PDF. The Gouraud field is not converted into a
 second analytic light, does not cast an additional shadow, and is never
 normalized per frame. The authoritative 50 Hz light controls, completed-frame
 interpolation, and presentation tessellation therefore govern the secondary
@@ -152,8 +154,9 @@ depth-aware parity composition paths.
 Native tests cover settings, PBR sheet extraction/channel packing/factors,
 required-file metadata, tessellation endpoints/bounds/shared edges,
 secondary authored-light conversion, primary-emissive isolation, and PBR
-composition; emissive clipping/source-PVST lists; animated current/prior
-surface and polygon-light linkage; temporal response; and PBR channel
+composition; emissive clipping/source-PVST lists; invariant emitter importance
+with proportional animated radiance; animated current/prior surface and
+polygon-light linkage; temporal response; and PBR channel
 composition. The hidden RTX smoke
 runs all Levels A-P with freshly rebuilt Vulkan shaders and checks
 secondary-ray intersections, nonzero diffuse radiance from authored Gouraud
