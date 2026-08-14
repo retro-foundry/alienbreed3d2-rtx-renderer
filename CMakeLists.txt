@@ -5,7 +5,8 @@ project(alienbreed3d2_rtx_renderer VERSION 0.1.0 LANGUAGES C CXX)
 include(CMakeParseArguments)
 include(FetchContent)
 
-set(AB3D2_RTX_MODULE_DIR "${CMAKE_CURRENT_LIST_DIR}")
+set(AB3D2_RTX_MODULE_DIR "${CMAKE_CURRENT_LIST_DIR}" CACHE INTERNAL
+    "Absolute path to the AB3D2 RTX renderer module" FORCE)
 
 function(ab3d2_attach_rtx_renderer)
   set(one_value_args
@@ -168,4 +169,3 @@ function(ab3d2_attach_rtx_renderer)
     COMMENT "Stage Vulkan RTX shaders and material package"
   )
 endfunction()
-
