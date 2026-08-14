@@ -22,10 +22,11 @@ Each RTX presentation executes these ordered stages:
    roughness, metalness, emissive, scene position/depth, motion, material and
    primitive data.
 2. Like Q2RTX's single-GPU two-field dispatch, every output pixel receives a
-   fresh lighting sample each frame. Up to eight exact solid-angle candidates
-   are selected from the current source ZoneT PVST light list, then the chosen
-   emissive polygon is sampled in solid angle and visibility is traced for
-   direct diffuse/specular lighting.
+   fresh lighting sample each frame. Up to sixteen exact solid-angle candidates
+   are selected from the current source ZoneT PVST light list. Q2RTX's
+   `pt_light_stats` visibility prior reshapes their mass from the preceding
+   frame's shadow hit/miss counts before the chosen emissive polygon is sampled
+   in solid angle and traced for direct diffuse/specular lighting.
 3. A diffuse bounce plus GGX-VNDF reflection ray produces low-frequency
    indirect and specular channels. Every secondary surface performs the same
    PVST-constrained emissive next-event estimate; emissive hits remain visible
@@ -147,8 +148,17 @@ Physical emitter polygons are extracted before presentation tessellation,
 clipped in repeating UV space to Q2RTX's nonblack emissive bounds, and assigned
 the scene-linear rectangle-average radiance. Source geometry carries its ZoneT
 zone through the G-buffer; per-zone light lists come from the authored PVST,
-with Q2RTX's eight-candidate partitioned solid-angle selection. This replaces
-the old camera-distance CDF, whole-wall emitters, and sealed-room light leakage.
+with sixteen-candidate partitioned solid-angle selection. Each clipped emitter
+also receives a persistent CPU slot derived from source-instance identity,
+source triangle, UV repeat, and clipped fan triangle. Three rotating GPU buffers
+record Q2RTX's six normal-direction buckets per PVST list and emitter slot:
+offset zero is a visible shadow ray and offset one is blocked. The preceding
+frame's hit ratio scales candidate mass with Q2RTX's exact 0.1 floor; a candidate
+with no observations retains full mass. Position and animated-light changes do
+not disturb identity, while incompatible geometry, UV, material, or PVST layout
+changes reset all three buffers rather than attaching history to another light.
+This replaces the old camera-distance CDF, whole-wall emitters, and sealed-room
+light leakage without biasing the radiance/PDF estimator.
 The AB3D2 sky is a backdrop, not a physical environment light.
 
 World and source vector vertices retain current and previous presentation
@@ -165,8 +175,10 @@ Native tests cover settings, PBR sheet extraction/channel packing/factors,
 required-file metadata, tessellation endpoints/bounds/shared edges,
 secondary authored-light conversion, primary-emissive isolation, and PBR
 composition; emissive clipping/source-PVST lists; emitter importance tracking
-proportional animated radiance; animated current/prior surface and
-polygon-light linkage; temporal response; and PBR channel
+proportional animated radiance; persistent emitter identity across position and
+brightness animation; the Q2RTX unseen/hit/miss visibility factor and its 0.1
+floor; animated current/prior surface and polygon-light linkage; temporal
+response; and PBR channel
 composition. The hidden RTX smoke
 runs all Levels A-P with freshly rebuilt Vulkan shaders and checks
 secondary-ray intersections, nonzero diffuse radiance from authored Gouraud

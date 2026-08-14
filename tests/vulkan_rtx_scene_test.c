@@ -240,13 +240,17 @@ int main(void)
             {1.0f, 0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 6u, 0u},
             {0.0f, 1.0f, 0.0f, 1.0f, 0.0f, 1.0f, 6u, 0u}
         };
+        uint32_t light_identities[3] = {42u, 42u, 42u};
         RendererVulkanRtxCpuScene light_scene = {
             .vertices = light_vertices,
-            .vertex_count = 3u
+            .vertex_count = 3u,
+            .vertex_identities = light_identities
         };
+        RendererVulkanRtxLightHistory light_history = {0};
         RendererVulkanRtxLightUpload upload = {0};
         float full_light_radiance;
         float full_importance_radiance;
+        uint64_t stable_identity_generation;
 
         emissive_pixels[(1u * 4u + 1u) * 4u] = 255u;
         emissive_pixels[(2u * 4u + 2u) * 4u] = 255u;
@@ -269,10 +273,12 @@ int main(void)
                 1.0f;
         }
         if (!renderer_vulkan_rtx_lights_build(
-                &light_scene, materials, infos, NULL, &upload,
+                &light_scene, materials, infos, NULL, &light_history, &upload,
                 error, sizeof(error)) ||
             upload.light_count != 1u || upload.list_count != 1u ||
             upload.list_index_count != 1u || upload.word_count != 24u ||
+            upload.stats_slot_count != 1u || upload.words[2] != 1u ||
+            upload.words[RENDERER_VULKAN_RTX_LIGHT_HEADER_WORDS + 7u] != 0u ||
             !nearly_equal(packed_float(
                 &upload.words[RENDERER_VULKAN_RTX_LIGHT_HEADER_WORDS]),
                 0.25f) ||
@@ -294,13 +300,21 @@ int main(void)
             &upload.words[RENDERER_VULKAN_RTX_LIGHT_HEADER_WORDS + 12u]);
         full_importance_radiance = packed_float(
             &upload.words[RENDERER_VULKAN_RTX_LIGHT_HEADER_WORDS + 3u]);
+        stable_identity_generation = upload.identity_generation;
         renderer_vulkan_rtx_lights_release(&upload);
+        for (uint32_t vertex = 0u; vertex < 3u; ++vertex) {
+            light_vertices[vertex].position_x += 8.0f;
+            light_vertices[vertex].position_y -= 3.0f;
+        }
         for (uint32_t vertex = 0u; vertex < 3u; ++vertex) {
             light_vertices[vertex].secondary_gouraud_irradiance = 0.25f;
         }
         if (!renderer_vulkan_rtx_lights_build(
-                &light_scene, materials, infos, NULL, &upload,
+                &light_scene, materials, infos, NULL, &light_history, &upload,
                 error, sizeof(error)) ||
+            upload.identity_generation != stable_identity_generation ||
+            upload.stats_slot_count != 1u ||
+            upload.words[RENDERER_VULKAN_RTX_LIGHT_HEADER_WORDS + 7u] != 0u ||
             !nearly_equal(packed_float(
                 &upload.words[RENDERER_VULKAN_RTX_LIGHT_HEADER_WORDS + 12u]),
                 full_light_radiance * 0.25f) ||
@@ -346,9 +360,14 @@ int main(void)
             lighting.zone_potential_visibility = visibility;
             lighting.zone_potential_visibility_stride = 1u;
             if (!renderer_vulkan_rtx_lights_build(
-                    &light_scene, materials, infos, &lighting, &upload,
+                    &light_scene, materials, infos, &lighting,
+                    &light_history, &upload,
                     error, sizeof(error)) ||
-                upload.list_count != 3u || upload.list_index_count != 2u) {
+                upload.list_count != 3u || upload.list_index_count != 2u ||
+                upload.stats_slot_count != 1u ||
+                upload.identity_generation == stable_identity_generation ||
+                upload.words[RENDERER_VULKAN_RTX_LIGHT_HEADER_WORDS + 7u] !=
+                    0u) {
                 fprintf(stderr, "RTX source-PVST light lists failed: %s\n",
                         error);
                 renderer_vulkan_rtx_lights_release(&upload);
@@ -368,6 +387,17 @@ int main(void)
             }
             renderer_vulkan_rtx_lights_release(&upload);
         }
+        if (!nearly_equal(
+                renderer_vulkan_rtx_light_visibility_factor(0u, 0u), 1.0f) ||
+            !nearly_equal(
+                renderer_vulkan_rtx_light_visibility_factor(9u, 1u), 0.9f) ||
+            !nearly_equal(
+                renderer_vulkan_rtx_light_visibility_factor(0u, 10u), 0.1f)) {
+            fprintf(stderr, "RTX Q2 light visibility prior is inconsistent\n");
+            renderer_vulkan_rtx_light_history_release(&light_history);
+            return 1;
+        }
+        renderer_vulkan_rtx_light_history_release(&light_history);
     }
     return 0;
 }

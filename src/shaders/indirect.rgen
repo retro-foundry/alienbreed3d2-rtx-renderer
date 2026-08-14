@@ -50,7 +50,7 @@ vec3 sample_bounce_irradiance(vec3 position, vec3 normal, uint zone_index,
 
     if (sample_emissive_light(
             position, normal, zone_index, -direction_to_previous,
-            1.0, 1.0, 0.0, light_rng, light)) {
+            1.0, 1.0, 0.0, light_rng, frame.temporal_control.x, light)) {
         float cosine = max(dot(normal, light.direction), 0.0);
 
         if (cosine > 0.0 &&
@@ -69,6 +69,9 @@ vec3 sample_bounce_irradiance(vec3 position, vec3 normal, uint zone_index,
                 shadow_origin, RAY_TMIN,
                 shadow_vector / max(shadow_distance, 1e-6),
                 shadow_distance - RAY_ENDPOINT_MARGIN, 1);
+            record_emissive_light_visibility(
+                light, normal, frame.temporal_control.x,
+                shadow_visible != 0u);
             if (shadow_visible != 0u) {
                 source_change = max(source_change, light.source_change);
                 return light.weighted_radiance * cosine;

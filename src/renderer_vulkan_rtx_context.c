@@ -640,6 +640,7 @@ static int renderer_vulkan_select_device(RendererVulkanContext *context,
         features.pNext = &vulkan_12_features;
         vkGetPhysicalDeviceFeatures2(devices[device_index], &features);
         if (!features.features.samplerAnisotropy ||
+            !features.features.shaderStorageBufferArrayDynamicIndexing ||
             !vulkan_12_features.bufferDeviceAddress ||
             !vulkan_12_features.descriptorIndexing ||
             !vulkan_12_features.scalarBlockLayout ||
@@ -712,6 +713,7 @@ static int renderer_vulkan_create_device(RendererVulkanContext *context,
     vulkan_12_features.descriptorIndexing = VK_TRUE;
     vulkan_12_features.scalarBlockLayout = VK_TRUE;
     device_features.samplerAnisotropy = VK_TRUE;
+    device_features.shaderStorageBufferArrayDynamicIndexing = VK_TRUE;
     queue_info.queueFamilyIndex = context->queue_family;
     queue_info.queueCount = 1u;
     queue_info.pQueuePriorities = &queue_priority;

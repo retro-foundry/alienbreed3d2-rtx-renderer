@@ -85,7 +85,7 @@ void main()
                 position_depth.xyz, normal, zone_index,
                 normalize(position_depth.xyz - frame.origin.xyz),
                 phong_exponent, phong_scale, phong_weight,
-                light_rng, light)) {
+                light_rng, frame.temporal_control.x, light)) {
             float surface_cosine = max(dot(normal, light.direction), 0.0);
 
             if (surface_cosine > 0.0 &&
@@ -105,6 +105,9 @@ void main()
                     shadow_origin, RAY_TMIN,
                     shadow_vector / max(shadow_distance, 1e-6),
                     shadow_distance - RAY_ENDPOINT_MARGIN, 1);
+                record_emissive_light_visibility(
+                    light, normal, frame.temporal_control.x,
+                    shadow_visible != 0u);
                 if (shadow_visible != 0u) {
                     vec3 light_color = light.weighted_radiance;
                     vec3 f0;

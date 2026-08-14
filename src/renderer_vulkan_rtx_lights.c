@@ -32,13 +32,22 @@ typedef struct {
     float importance_radiance;
     float source_change;
     uint16_t zone_index;
+    uint32_t stats_slot;
 } RendererVulkanRtxLight;
 
 typedef struct {
     RendererVulkanRtxLight *lights;
     uint32_t light_count;
     uint32_t light_capacity;
+    RendererVulkanRtxLightHistory *history;
 } RendererVulkanRtxLightBuild;
+
+struct RendererVulkanRtxLightIdentityEntry {
+    uint64_t identity;
+    uint64_t last_seen_serial;
+    uint32_t slot;
+    uint8_t used;
+};
 
 static void renderer_vulkan_rtx_lights_set_error(
     char *error, size_t error_size, const char *message)
@@ -46,6 +55,195 @@ static void renderer_vulkan_rtx_lights_set_error(
     if (error && error_size > 0u) {
         (void)snprintf(error, error_size, "%s", message);
     }
+}
+
+static uint64_t renderer_vulkan_rtx_light_hash_word(
+    uint64_t hash, uint32_t word)
+{
+    for (uint32_t byte = 0u; byte < 4u; ++byte) {
+        hash ^= (uint8_t)(word >> (byte * 8u));
+        hash *= UINT64_C(1099511628211);
+    }
+    return hash;
+}
+
+static uint32_t renderer_vulkan_rtx_light_float_word(float value)
+{
+    uint32_t word;
+
+    memcpy(&word, &value, sizeof(word));
+    return word;
+}
+
+static uint64_t renderer_vulkan_rtx_light_layout_signature(
+    const RendererVulkanRtxCpuScene *scene,
+    const RendererVulkanRtxMaterialGpu *materials,
+    const RendererVulkanRtxEmissiveInfo *emissive_info,
+    const SceneLighting *lighting)
+{
+    uint64_t hash = UINT64_C(1469598103934665603);
+
+    hash = renderer_vulkan_rtx_light_hash_word(hash, scene->vertex_count);
+    for (uint32_t base = 0u; base + 2u < scene->vertex_count; base += 3u) {
+        const RendererVulkanRtxVertex *vertices = &scene->vertices[base];
+        uint32_t layer = vertices[0].material_layer;
+
+        hash = renderer_vulkan_rtx_light_hash_word(hash, base / 3u);
+        hash = renderer_vulkan_rtx_light_hash_word(hash, layer);
+        hash = renderer_vulkan_rtx_light_hash_word(hash, vertices[0].flags);
+        for (uint32_t vertex = 0u; vertex < 3u; ++vertex) {
+            hash = renderer_vulkan_rtx_light_hash_word(
+                hash, scene->vertex_identities[base + vertex]);
+            hash = renderer_vulkan_rtx_light_hash_word(
+                hash, renderer_vulkan_rtx_light_float_word(
+                    vertices[vertex].texture_u));
+            hash = renderer_vulkan_rtx_light_hash_word(
+                hash, renderer_vulkan_rtx_light_float_word(
+                    vertices[vertex].texture_v));
+        }
+        if (layer < RENDERER_VULKAN_RTX_MATERIAL_LAYER_COUNT) {
+            hash = renderer_vulkan_rtx_light_hash_word(
+                hash, materials[layer].flags);
+            hash = renderer_vulkan_rtx_light_hash_word(
+                hash, renderer_vulkan_rtx_light_float_word(
+                    materials[layer].emissive_factor));
+            hash = renderer_vulkan_rtx_light_hash_word(
+                hash, emissive_info[layer].valid);
+            hash = renderer_vulkan_rtx_light_hash_word(
+                hash, renderer_vulkan_rtx_light_float_word(
+                    emissive_info[layer].minimum_u));
+            hash = renderer_vulkan_rtx_light_hash_word(
+                hash, renderer_vulkan_rtx_light_float_word(
+                    emissive_info[layer].maximum_u));
+            hash = renderer_vulkan_rtx_light_hash_word(
+                hash, renderer_vulkan_rtx_light_float_word(
+                    emissive_info[layer].minimum_v));
+            hash = renderer_vulkan_rtx_light_hash_word(
+                hash, renderer_vulkan_rtx_light_float_word(
+                    emissive_info[layer].maximum_v));
+        }
+    }
+    if (lighting && lighting->zone_count > 0u &&
+        lighting->zone_potential_visibility &&
+        lighting->zone_potential_visibility_stride > 0u) {
+        size_t byte_count = (size_t)lighting->zone_count *
+            lighting->zone_potential_visibility_stride;
+
+        hash = renderer_vulkan_rtx_light_hash_word(hash, lighting->zone_count);
+        hash = renderer_vulkan_rtx_light_hash_word(
+            hash, lighting->zone_potential_visibility_stride);
+        for (size_t index = 0u; index < byte_count; ++index) {
+            hash ^= lighting->zone_potential_visibility[index];
+            hash *= UINT64_C(1099511628211);
+        }
+    }
+    return hash;
+}
+
+static void renderer_vulkan_rtx_light_history_reset(
+    RendererVulkanRtxLightHistory *history, uint64_t layout_signature,
+    uint32_t list_count)
+{
+    uint64_t generation = history->generation + 1u;
+
+    free(history->entries);
+    memset(history, 0, sizeof(*history));
+    history->layout_signature = layout_signature;
+    history->list_count = list_count;
+    history->generation = generation != 0u ? generation : 1u;
+}
+
+static uint32_t renderer_vulkan_rtx_light_identity_bucket(
+    uint64_t identity, uint32_t capacity)
+{
+    identity ^= identity >> 33u;
+    identity *= UINT64_C(0xff51afd7ed558ccd);
+    identity ^= identity >> 33u;
+    identity *= UINT64_C(0xc4ceb9fe1a85ec53);
+    identity ^= identity >> 33u;
+    return (uint32_t)identity & (capacity - 1u);
+}
+
+static int renderer_vulkan_rtx_light_history_grow(
+    RendererVulkanRtxLightHistory *history, char *error, size_t error_size)
+{
+    uint32_t next_capacity = history->entry_capacity == 0u ? 256u :
+        history->entry_capacity * 2u;
+    RendererVulkanRtxLightIdentityEntry *next;
+
+    if (next_capacity < history->entry_capacity ||
+        (size_t)next_capacity > SIZE_MAX / sizeof(*next)) {
+        renderer_vulkan_rtx_lights_set_error(
+            error, error_size, "Vulkan RTX light identity table overflowed");
+        return 0;
+    }
+    next = calloc(next_capacity, sizeof(*next));
+    if (!next) {
+        renderer_vulkan_rtx_lights_set_error(
+            error, error_size, "Vulkan RTX light identity allocation failed");
+        return 0;
+    }
+    for (uint32_t index = 0u; index < history->entry_capacity; ++index) {
+        RendererVulkanRtxLightIdentityEntry entry = history->entries[index];
+
+        if (entry.used != 0u) {
+            uint32_t bucket = renderer_vulkan_rtx_light_identity_bucket(
+                entry.identity, next_capacity);
+
+            while (next[bucket].used != 0u)
+                bucket = (bucket + 1u) & (next_capacity - 1u);
+            next[bucket] = entry;
+        }
+    }
+    free(history->entries);
+    history->entries = next;
+    history->entry_capacity = next_capacity;
+    return 1;
+}
+
+static int renderer_vulkan_rtx_light_history_assign(
+    RendererVulkanRtxLightHistory *history, uint64_t identity,
+    uint32_t *out_slot, char *error, size_t error_size)
+{
+    uint32_t bucket;
+
+    if (history->entry_capacity == 0u ||
+        ((uint64_t)history->entry_count + 1u) * 10u >=
+            (uint64_t)history->entry_capacity * 7u) {
+        if (!renderer_vulkan_rtx_light_history_grow(
+                history, error, error_size)) return 0;
+    }
+    bucket = renderer_vulkan_rtx_light_identity_bucket(
+        identity, history->entry_capacity);
+    while (history->entries[bucket].used != 0u) {
+        RendererVulkanRtxLightIdentityEntry *entry = &history->entries[bucket];
+
+        if (entry->identity == identity) {
+            if (entry->last_seen_serial == history->build_serial) {
+                renderer_vulkan_rtx_lights_set_error(
+                    error, error_size,
+                    "Vulkan RTX clipped light identity collided");
+                return 0;
+            }
+            entry->last_seen_serial = history->build_serial;
+            *out_slot = entry->slot;
+            return 1;
+        }
+        bucket = (bucket + 1u) & (history->entry_capacity - 1u);
+    }
+    if (history->next_slot == UINT32_MAX) {
+        renderer_vulkan_rtx_lights_set_error(
+            error, error_size, "Vulkan RTX light statistics slots overflowed");
+        return 0;
+    }
+    history->entries[bucket].used = 1u;
+    history->entries[bucket].identity = identity;
+    history->entries[bucket].last_seen_serial = history->build_serial;
+    history->entries[bucket].slot = history->next_slot++;
+    ++history->entry_count;
+    ++history->generation;
+    *out_slot = history->entries[bucket].slot;
+    return 1;
 }
 
 static float renderer_vulkan_rtx_light_area(
@@ -69,6 +267,7 @@ static int renderer_vulkan_rtx_light_append(
     const RendererVulkanRtxLightVertex *b,
     const RendererVulkanRtxLightVertex *c,
     const float base_radiance[3], uint16_t zone_index,
+    uint64_t identity,
     char *error, size_t error_size)
 {
     RendererVulkanRtxLight *light;
@@ -104,6 +303,12 @@ static int renderer_vulkan_rtx_light_append(
     }
     light = &build->lights[build->light_count++];
     memset(light, 0, sizeof(*light));
+    if (!renderer_vulkan_rtx_light_history_assign(
+            build->history, identity, &light->stats_slot,
+            error, error_size)) {
+        --build->light_count;
+        return 0;
+    }
     for (uint32_t axis = 0u; axis < 3u; ++axis) {
         light->position[0][axis] = a->position[axis];
         light->position[1][axis] = b->position[axis];
@@ -187,7 +392,7 @@ static int renderer_vulkan_rtx_light_clip_triangle(
     RendererVulkanRtxLightBuild *build,
     const RendererVulkanRtxVertex *vertices,
     const RendererVulkanRtxEmissiveInfo *info, float emissive_factor,
-    uint16_t zone_index,
+    uint16_t zone_index, uint64_t source_identity,
     char *error, size_t error_size)
 {
     RendererVulkanRtxLightVertex original[3];
@@ -253,9 +458,16 @@ static int renderer_vulkan_rtx_light_clip_triangle(
                 output = swap;
             }
             for (uint32_t index = 1u; index + 1u < count; ++index) {
+                uint64_t identity = renderer_vulkan_rtx_light_hash_word(
+                    source_identity, (uint32_t)tile_x);
+
+                identity = renderer_vulkan_rtx_light_hash_word(
+                    identity, (uint32_t)tile_y);
+                identity = renderer_vulkan_rtx_light_hash_word(
+                    identity, index - 1u);
                 if (!renderer_vulkan_rtx_light_append(
                         build, &input[0], &input[index], &input[index + 1u],
-                        radiance, zone_index, error, error_size)) {
+                        radiance, zone_index, identity, error, error_size)) {
                     return 0;
                 }
             }
@@ -276,11 +488,31 @@ void renderer_vulkan_rtx_lights_release(RendererVulkanRtxLightUpload *upload)
     memset(upload, 0, sizeof(*upload));
 }
 
+void renderer_vulkan_rtx_light_history_release(
+    RendererVulkanRtxLightHistory *history)
+{
+    if (!history) return;
+    free(history->entries);
+    memset(history, 0, sizeof(*history));
+}
+
+float renderer_vulkan_rtx_light_visibility_factor(
+    uint32_t hits, uint32_t misses)
+{
+    uint64_t total = (uint64_t)hits + misses;
+    float factor;
+
+    if (total == 0u) return 1.0f;
+    factor = (float)((double)hits / (double)total);
+    return fmaxf(factor, 0.1f);
+}
+
 int renderer_vulkan_rtx_lights_build(
     const RendererVulkanRtxCpuScene *source_scene,
     const RendererVulkanRtxMaterialGpu *materials,
     const RendererVulkanRtxEmissiveInfo *emissive_info,
     const SceneLighting *lighting,
+    RendererVulkanRtxLightHistory *history,
     RendererVulkanRtxLightUpload *out_upload,
     char *error, size_t error_size)
 {
@@ -295,35 +527,14 @@ int renderer_vulkan_rtx_lights_build(
     uint32_t *words = NULL;
     int success = 0;
 
-    if (!source_scene || !materials || !emissive_info || !out_upload) {
+    if (!source_scene || !source_scene->vertices ||
+        !source_scene->vertex_identities || !materials || !emissive_info ||
+        !history || !out_upload) {
         renderer_vulkan_rtx_lights_set_error(
             error, error_size, "Vulkan RTX light builder input is invalid");
         return 0;
     }
     memset(out_upload, 0, sizeof(*out_upload));
-    for (uint32_t base = 0u; base + 2u < source_scene->vertex_count;
-         base += 3u) {
-        const RendererVulkanRtxVertex *vertices = &source_scene->vertices[base];
-        uint32_t layer = vertices[0].material_layer;
-        uint32_t encoded_zone =
-            (vertices[0].flags & RENDERER_VULKAN_RTX_VERTEX_ZONE_MASK) >>
-            RENDERER_VULKAN_RTX_VERTEX_ZONE_SHIFT;
-        uint16_t zone_index = encoded_zone > 0u ?
-            (uint16_t)(encoded_zone - 1u) : UINT16_MAX;
-
-        if (layer >= RENDERER_VULKAN_RTX_MATERIAL_LAYER_COUNT ||
-            (vertices[0].flags & RENDERER_VULKAN_RTX_VERTEX_FLAG_VECTOR_MODEL) != 0u ||
-            (materials[layer].flags & RENDERER_VULKAN_RTX_MATERIAL_FLAG_LIGHT) == 0u ||
-            !emissive_info[layer].valid) {
-            continue;
-        }
-        if (!renderer_vulkan_rtx_light_clip_triangle(
-                &build, vertices, &emissive_info[layer],
-                materials[layer].emissive_factor, zone_index,
-                error, error_size)) {
-            goto done;
-        }
-    }
     if (lighting && lighting->zone_count > 0u &&
         lighting->zone_potential_visibility &&
         lighting->zone_potential_visibility_stride > 0u) {
@@ -336,6 +547,56 @@ int renderer_vulkan_rtx_lights_build(
         }
         pvs_list_count = lighting->zone_count;
         list_count = pvs_list_count + 1u; /* final list is the global fallback */
+    }
+    {
+        uint64_t layout_signature = renderer_vulkan_rtx_light_layout_signature(
+            source_scene, materials, emissive_info, lighting);
+
+        if (history->layout_signature != layout_signature ||
+            history->list_count != list_count) {
+            renderer_vulkan_rtx_light_history_reset(
+                history, layout_signature, list_count);
+        }
+        if (++history->build_serial == 0u) {
+            history->build_serial = 1u;
+            for (uint32_t index = 0u; index < history->entry_capacity; ++index)
+                history->entries[index].last_seen_serial = 0u;
+        }
+    }
+    build.history = history;
+    for (uint32_t base = 0u; base + 2u < source_scene->vertex_count;
+         base += 3u) {
+        const RendererVulkanRtxVertex *vertices = &source_scene->vertices[base];
+        uint32_t layer = vertices[0].material_layer;
+        uint64_t source_identity = UINT64_C(1469598103934665603);
+        uint32_t encoded_zone =
+            (vertices[0].flags & RENDERER_VULKAN_RTX_VERTEX_ZONE_MASK) >>
+            RENDERER_VULKAN_RTX_VERTEX_ZONE_SHIFT;
+        uint16_t zone_index = encoded_zone > 0u ?
+            (uint16_t)(encoded_zone - 1u) : UINT16_MAX;
+
+        if (layer >= RENDERER_VULKAN_RTX_MATERIAL_LAYER_COUNT ||
+            (vertices[0].flags & RENDERER_VULKAN_RTX_VERTEX_FLAG_VECTOR_MODEL) != 0u ||
+            (materials[layer].flags & RENDERER_VULKAN_RTX_MATERIAL_FLAG_LIGHT) == 0u ||
+            !emissive_info[layer].valid) {
+            continue;
+        }
+        source_identity = renderer_vulkan_rtx_light_hash_word(
+            source_identity, base / 3u);
+        source_identity = renderer_vulkan_rtx_light_hash_word(
+            source_identity, layer);
+        source_identity = renderer_vulkan_rtx_light_hash_word(
+            source_identity, vertices[0].flags);
+        for (uint32_t vertex = 0u; vertex < 3u; ++vertex) {
+            source_identity = renderer_vulkan_rtx_light_hash_word(
+                source_identity, source_scene->vertex_identities[base + vertex]);
+        }
+        if (!renderer_vulkan_rtx_light_clip_triangle(
+                &build, vertices, &emissive_info[layer],
+                materials[layer].emissive_factor, zone_index, source_identity,
+                error, error_size)) {
+            goto done;
+        }
     }
     list_offsets = calloc((size_t)list_count + 1u, sizeof(*list_offsets));
     if (!list_offsets) {
@@ -423,7 +684,9 @@ int renderer_vulkan_rtx_lights_build(
     }
     words[0] = build.light_count;
     words[1] = list_count;
-    words[2] = list_index_count;
+    /* Header z is the persistent slot stride used by Q2RTX light statistics.
+     * CPU callers retain list_index_count in RendererVulkanRtxLightUpload. */
+    words[2] = history->next_slot;
     words[3] = pvs_list_count;
     for (uint32_t index = 0u; index < build.light_count; ++index) {
         const RendererVulkanRtxLight *light = &build.lights[index];
@@ -439,6 +702,7 @@ int renderer_vulkan_rtx_lights_build(
         }
         renderer_vulkan_rtx_light_store_float(
             &words[base + 3u], light->importance_radiance);
+        words[base + 7u] = light->stats_slot;
         for (uint32_t axis = 0u; axis < 3u; ++axis) {
             renderer_vulkan_rtx_light_store_float(
                 &words[base + 12u + axis], light->radiance[axis]);
@@ -462,6 +726,8 @@ int renderer_vulkan_rtx_lights_build(
     out_upload->light_count = build.light_count;
     out_upload->list_count = list_count;
     out_upload->list_index_count = list_index_count;
+    out_upload->stats_slot_count = history->next_slot;
+    out_upload->identity_generation = history->generation;
     words = NULL;
     success = 1;
 

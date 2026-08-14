@@ -45,7 +45,8 @@ enum {
     RENDERER_VULKAN_RTX_DESCRIPTOR_TAA_HISTORY_B = 35,
     RENDERER_VULKAN_RTX_DESCRIPTOR_BLUE_NOISE = 36,
     RENDERER_VULKAN_RTX_DESCRIPTOR_SKY = 37,
-    RENDERER_VULKAN_RTX_DESCRIPTOR_COUNT = 38,
+    RENDERER_VULKAN_RTX_DESCRIPTOR_LIGHT_STATS = 38,
+    RENDERER_VULKAN_RTX_DESCRIPTOR_COUNT = 39,
     RENDERER_VULKAN_RTX_HISTOGRAM_BIN_COUNT = 128,
     RENDERER_VULKAN_RTX_DIAGNOSTIC_WORD_COUNT = 8
 };
@@ -99,6 +100,8 @@ struct RendererVulkanRtx {
     RendererVulkanBuffer diagnostics;
     RendererVulkanBuffer tone_mapping;
     RendererVulkanBuffer emissive_triangles;
+    RendererVulkanBuffer light_stats[3];
+    RendererVulkanRtxLightHistory light_history;
     RendererVulkanRtxTargets targets;
     VkStridedDeviceAddressRegionKHR raygen_regions[
         RENDERER_VULKAN_RTX_RAYGEN_COUNT];
@@ -113,6 +116,7 @@ struct RendererVulkanRtx {
     uint8_t previous_camera_valid;
     uint64_t last_tone_mapping_counter;
     uint8_t timestamp_valid;
+    uint8_t light_stats_reset_all;
     uint8_t taa_read_index;
     uint32_t sample_sequence;
     uint16_t target_fps;
@@ -123,6 +127,7 @@ struct RendererVulkanRtx {
     uint32_t history_vertex_count;
     uint64_t history_material_signature;
     uint64_t history_sky_signature;
+    uint64_t light_stats_identity_generation;
     RendererVulkanRtxFrameState previous_frame_state;
     size_t last_ui_coverage;
     size_t last_projectile_coverage;
@@ -351,6 +356,13 @@ static int renderer_vulkan_rtx_create_descriptor_state(
     bindings[RENDERER_VULKAN_RTX_DESCRIPTOR_SKY].descriptorCount = 1u;
     bindings[RENDERER_VULKAN_RTX_DESCRIPTOR_SKY].stageFlags =
         VK_SHADER_STAGE_COMPUTE_BIT;
+    bindings[RENDERER_VULKAN_RTX_DESCRIPTOR_LIGHT_STATS].binding =
+        RENDERER_VULKAN_RTX_DESCRIPTOR_LIGHT_STATS;
+    bindings[RENDERER_VULKAN_RTX_DESCRIPTOR_LIGHT_STATS].descriptorType =
+        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    bindings[RENDERER_VULKAN_RTX_DESCRIPTOR_LIGHT_STATS].descriptorCount = 3u;
+    bindings[RENDERER_VULKAN_RTX_DESCRIPTOR_LIGHT_STATS].stageFlags =
+        VK_SHADER_STAGE_RAYGEN_BIT_KHR;
     layout_info.bindingCount = RENDERER_VULKAN_RTX_DESCRIPTOR_COUNT;
     layout_info.pBindings = bindings;
     result = vkCreateDescriptorSetLayout(
@@ -366,7 +378,7 @@ static int renderer_vulkan_rtx_create_descriptor_state(
     pool_sizes[1].type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
     pool_sizes[1].descriptorCount = 19u;
     pool_sizes[2].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-    pool_sizes[2].descriptorCount = 9u;
+    pool_sizes[2].descriptorCount = 12u;
     pool_sizes[3].type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
     pool_sizes[3].descriptorCount = 9u;
     pool_info.maxSets = 1u;
@@ -751,6 +763,10 @@ void renderer_vulkan_rtx_destroy(RendererVulkanRtx *renderer)
                                        &renderer->tone_mapping);
         renderer_vulkan_buffer_destroy(
             &renderer->context, &renderer->emissive_triangles);
+        for (uint32_t index = 0u; index < 3u; ++index) {
+            renderer_vulkan_buffer_destroy(
+                &renderer->context, &renderer->light_stats[index]);
+        }
         renderer_vulkan_rtx_targets_destroy(&renderer->context,
                                              &renderer->targets);
         if (renderer->timestamp_pool != VK_NULL_HANDLE) {
@@ -781,6 +797,7 @@ void renderer_vulkan_rtx_destroy(RendererVulkanRtx *renderer)
         }
     }
     renderer_vulkan_rtx_cpu_scene_destroy(&renderer->emissive_source_scene);
+    renderer_vulkan_rtx_light_history_release(&renderer->light_history);
     renderer_vulkan_context_destroy(&renderer->context);
     free(renderer);
 }
@@ -827,6 +844,70 @@ int renderer_vulkan_rtx_set_debug_view(RendererVulkanRtx *renderer,
     return 1;
 }
 
+static int renderer_vulkan_rtx_light_stats_ensure(
+    RendererVulkanRtx *renderer,
+    const RendererVulkanRtxLightUpload *upload,
+    char *error, size_t error_size)
+{
+    uint64_t slot_count = upload->stats_slot_count != 0u ?
+        upload->stats_slot_count : 1u;
+    uint64_t word_count;
+    VkDeviceSize required_size;
+    int recreate = 0;
+
+    if (upload->list_count == 0u ||
+        slot_count > UINT64_MAX / upload->list_count ||
+        (word_count = (uint64_t)upload->list_count * slot_count) >
+            UINT64_MAX / 12u) {
+        renderer_vulkan_rtx_set_error(
+            error, error_size,
+            "Vulkan RTX light statistics allocation overflowed");
+        return 0;
+    }
+    word_count *= 12u;
+    if (word_count > UINT64_MAX / sizeof(uint32_t)) {
+        renderer_vulkan_rtx_set_error(
+            error, error_size,
+            "Vulkan RTX light statistics allocation overflowed");
+        return 0;
+    }
+    required_size = (VkDeviceSize)(word_count * sizeof(uint32_t));
+    for (uint32_t index = 0u; index < 3u; ++index) {
+        if (renderer->light_stats[index].size != required_size)
+            recreate = 1;
+    }
+    if (recreate) {
+        for (uint32_t index = 0u; index < 3u; ++index) {
+            renderer_vulkan_buffer_destroy(
+                &renderer->context, &renderer->light_stats[index]);
+        }
+        for (uint32_t index = 0u; index < 3u; ++index) {
+            if (!renderer_vulkan_buffer_create(
+                    &renderer->context, required_size,
+                    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                        VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                    VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                    &renderer->light_stats[index], error, error_size)) {
+                for (uint32_t destroy_index = 0u;
+                     destroy_index < 3u; ++destroy_index) {
+                    renderer_vulkan_buffer_destroy(
+                        &renderer->context,
+                        &renderer->light_stats[destroy_index]);
+                }
+                return 0;
+            }
+        }
+        renderer->light_stats_reset_all = 1u;
+    }
+    if (renderer->light_stats_identity_generation !=
+        upload->identity_generation) {
+        renderer->light_stats_identity_generation =
+            upload->identity_generation;
+        renderer->light_stats_reset_all = 1u;
+    }
+    return 1;
+}
+
 static int renderer_vulkan_rtx_prepare_emissive_triangles(
     RendererVulkanRtx *renderer, const SceneFrame *frame,
     char *error, size_t error_size)
@@ -856,8 +937,15 @@ static int renderer_vulkan_rtx_prepare_emissive_triangles(
     }
     if (!renderer_vulkan_rtx_lights_build(
             &source_scene, renderer->materials.factor_values,
-            renderer->materials.emissive_info, lighting, &upload,
+            renderer->materials.emissive_info, lighting,
+            &renderer->light_history, &upload,
             error, error_size)) {
+        renderer_vulkan_rtx_cpu_scene_destroy(&source_scene);
+        renderer_vulkan_rtx_lights_release(&upload);
+        return 0;
+    }
+    if (!renderer_vulkan_rtx_light_stats_ensure(
+            renderer, &upload, error, error_size)) {
         renderer_vulkan_rtx_cpu_scene_destroy(&source_scene);
         renderer_vulkan_rtx_lights_release(&upload);
         return 0;
@@ -916,6 +1004,7 @@ static void renderer_vulkan_rtx_update_descriptors(RendererVulkanRtx *renderer)
     VkDescriptorImageInfo taa_image_infos[2] = {0};
     VkDescriptorImageInfo blue_noise_image_info = {0};
     VkDescriptorImageInfo sky_image_info = {0};
+    VkDescriptorBufferInfo light_stats_buffer_infos[3] = {0};
     VkWriteDescriptorSet writes[RENDERER_VULKAN_RTX_DESCRIPTOR_COUNT] = {0};
 
     acceleration_write.accelerationStructureCount = 1u;
@@ -1116,6 +1205,23 @@ static void renderer_vulkan_rtx_update_descriptors(RendererVulkanRtx *renderer)
     writes[RENDERER_VULKAN_RTX_DESCRIPTOR_SKY].descriptorType =
         VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
     writes[RENDERER_VULKAN_RTX_DESCRIPTOR_SKY].pImageInfo = &sky_image_info;
+    for (uint32_t index = 0u; index < 3u; ++index) {
+        light_stats_buffer_infos[index].buffer =
+            renderer->light_stats[index].handle;
+        light_stats_buffer_infos[index].range =
+            renderer->light_stats[index].size;
+    }
+    writes[RENDERER_VULKAN_RTX_DESCRIPTOR_LIGHT_STATS].sType =
+        VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    writes[RENDERER_VULKAN_RTX_DESCRIPTOR_LIGHT_STATS].dstSet =
+        renderer->descriptor_set;
+    writes[RENDERER_VULKAN_RTX_DESCRIPTOR_LIGHT_STATS].dstBinding =
+        RENDERER_VULKAN_RTX_DESCRIPTOR_LIGHT_STATS;
+    writes[RENDERER_VULKAN_RTX_DESCRIPTOR_LIGHT_STATS].descriptorCount = 3u;
+    writes[RENDERER_VULKAN_RTX_DESCRIPTOR_LIGHT_STATS].descriptorType =
+        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    writes[RENDERER_VULKAN_RTX_DESCRIPTOR_LIGHT_STATS].pBufferInfo =
+        light_stats_buffer_infos;
     vkUpdateDescriptorSets(renderer->context.device,
                            RENDERER_VULKAN_RTX_DESCRIPTOR_COUNT,
                            writes, 0u, NULL);
@@ -1288,6 +1394,37 @@ static int renderer_vulkan_rtx_record_frame(
             VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR |
                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0u,
             0u, NULL, 1u, &diagnostic_barrier, 0u, NULL);
+    }
+    {
+        VkBufferMemoryBarrier barriers[3] = {0};
+        uint32_t current = renderer->sample_sequence % 3u;
+
+        for (uint32_t index = 0u; index < 3u; ++index) {
+            int clear = renderer->light_stats_reset_all != 0u ||
+                index == current;
+
+            if (clear) {
+                vkCmdFillBuffer(
+                    context->frame_command_buffer,
+                    renderer->light_stats[index].handle, 0u,
+                    renderer->light_stats[index].size, 0u);
+            }
+            barriers[index].sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+            barriers[index].srcAccessMask = clear ?
+                VK_ACCESS_TRANSFER_WRITE_BIT : VK_ACCESS_SHADER_WRITE_BIT;
+            barriers[index].dstAccessMask = VK_ACCESS_SHADER_READ_BIT |
+                VK_ACCESS_SHADER_WRITE_BIT;
+            barriers[index].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            barriers[index].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            barriers[index].buffer = renderer->light_stats[index].handle;
+            barriers[index].size = renderer->light_stats[index].size;
+        }
+        vkCmdPipelineBarrier(
+            context->frame_command_buffer,
+            VK_PIPELINE_STAGE_TRANSFER_BIT |
+                VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR,
+            VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR, 0u,
+            0u, NULL, 3u, barriers, 0u, NULL);
     }
     output_to_general.srcAccessMask = context->trace_output.layout ==
         VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL ? VK_ACCESS_TRANSFER_READ_BIT : 0u;
@@ -1818,6 +1955,7 @@ int renderer_vulkan_rtx_present(RendererVulkanRtx *renderer,
             error, error_size, "vkQueueSubmit(RTX frame)", result);
         return 0;
     }
+    renderer->light_stats_reset_all = 0u;
     renderer->timestamp_valid = 1u;
     renderer->history_valid = overlay_state.presentation_mode == 0u;
     renderer->history_vertex_count = renderer->scene.cpu.vertex_count;

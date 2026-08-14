@@ -20,18 +20,24 @@ Upstream commit f2526e9a165949f66e91e82f0d63aa7bb2567b4d.
  * MAX_BRUTEFORCE_SAMPLING, 16 halves the partition multiplier described on
  * sample_emissive_light below, 32 quarters it for four times the mass work. */
 #define LIGHT_CANDIDATE_COUNT 16u
+#define LIGHT_STATS_BUFFER_COUNT 3u
 
 layout(set = 0, binding = 15, std430) readonly buffer EmissiveLights {
-    /* light count, list count, list-index count, source-PVS list count */
+    /* light count, list count, persistent stats slots, source-PVS lists */
     uvec4 light_control;
     vec4 light_data[];
 };
+
+layout(set = 0, binding = 38, std430) buffer LightStatsBuffer {
+    uint stats[];
+} light_stats_buffers[LIGHT_STATS_BUFFER_COUNT];
 
 struct EmissiveLight {
     vec3 positions[3];
     vec3 radiance;
     float importance_radiance;
     float source_change;
+    uint stats_slot;
 };
 
 struct EmissiveLightSample {
@@ -42,6 +48,8 @@ struct EmissiveLightSample {
     float pdfw;
     float source_change;
     uint light_index;
+    uint list_index;
+    uint stats_slot;
 };
 
 EmissiveLight get_emissive_light(uint index)
@@ -54,6 +62,7 @@ EmissiveLight get_emissive_light(uint index)
     light.positions[2] = light_data[base + 2u].xyz;
     light.radiance = light_data[base + 3u].xyz;
     light.importance_radiance = light_data[base].w;
+    light.stats_slot = floatBitsToUint(light_data[base + 1u].w);
     light.source_change = light_data[base + 3u].w;
     return light;
 }
@@ -76,6 +85,60 @@ uint get_emissive_list_light(uint list_entry)
         light_control.x * 16u + light_control.y + 1u + list_entry);
 }
 
+/* Exact Q2RTX utils.glsl direction bucketing. Each light/list pair keeps
+ * independent visibility history for the six dominant surface-normal axes.
+ * Q2RTX path_tracer_rgen.h attributes this adaptive-shadow technique to
+ * Ward, 1994, "Adaptive Shadow Testing for Ray Tracing". */
+uint get_light_primary_direction(vec3 direction)
+{
+    vec3 absolute_direction = abs(direction);
+
+    if (absolute_direction.x > absolute_direction.y &&
+        absolute_direction.x > absolute_direction.z)
+        return direction.x < 0.0 ? 1u : 0u;
+    if (absolute_direction.y > absolute_direction.z)
+        return direction.y < 0.0 ? 3u : 2u;
+    return direction.z < 0.0 ? 5u : 4u;
+}
+
+uint get_light_stats_address(uint list_index, uint stats_slot, uint side)
+{
+    return (((list_index * light_control.z + stats_slot) * 6u + side) * 2u);
+}
+
+float get_light_visibility_factor(uint list_index, uint stats_slot,
+                                  vec3 normal, uint frame_index)
+{
+    if (stats_slot >= light_control.z) return 1.0;
+    uint buffer_index = (frame_index + LIGHT_STATS_BUFFER_COUNT - 1u) %
+        LIGHT_STATS_BUFFER_COUNT;
+    uint address = get_light_stats_address(
+        list_index, stats_slot, get_light_primary_direction(normal));
+    uint hits = light_stats_buffers[buffer_index].stats[address];
+    uint misses = light_stats_buffers[buffer_index].stats[address + 1u];
+    uint total = hits + misses;
+
+    return total > 0u ? max(float(hits) / float(total), 0.1) : 1.0;
+}
+
+void record_emissive_light_visibility(EmissiveLightSample light_sample,
+                                      vec3 normal, uint frame_index,
+                                      bool visible)
+{
+    if (light_sample.light_index == 0xffffffffu ||
+        light_sample.list_index >= light_control.y ||
+        light_sample.stats_slot >= light_control.z) return;
+    uint address = get_light_stats_address(
+        light_sample.list_index, light_sample.stats_slot,
+        get_light_primary_direction(normal));
+
+    /* Q2RTX path_tracer_rgen.h: offset zero is an unshadowed ray and offset
+     * one is a blocked ray. Current-frame atomics are sampled next frame. */
+    if (!visible) ++address;
+    atomicAdd(light_stats_buffers[
+        frame_index % LIGHT_STATS_BUFFER_COUNT].stats[address], 1u);
+}
+
 /* Q2RTX light_lists.h evaluates at most eight polygon candidates from the
  * current BSP/PVS list, partitioning longer lists without bias. AB3D2's
  * authored ZoneT PVST rows are the corresponding visibility authority.
@@ -88,15 +151,14 @@ uint get_emissive_list_light(uint list_entry)
  * one pixel renders its light several times too bright while its neighbours
  * sample other partitions and see nothing, which reads as noise in shadowed
  * areas. Sixteen halves that multiplier for twice the candidate mass work and
- * no extra rays. Raising it further has diminishing returns against real cost:
- * the principled fix is Q2RTX's pt_light_stats, which reshapes the CDF from
- * shadow hit/miss history so the candidates that are evaluated are the ones
- * that actually contribute - that needs stable per-light identity across
- * frames, which upstream maintains through light_counts_history and this port
- * does not yet have. */
+ * no extra rays. Q2RTX's pt_light_stats now supplies the complementary fix:
+ * prior-frame shadow hit/miss history reshapes this CDF, backed by persistent
+ * CPU emitter slots so a rebuilt AB3D2 geometry list cannot alias statistics
+ * from a different light. */
 bool sample_emissive_light(vec3 position, vec3 normal, uint zone_index,
                            vec3 view_direction, float phong_exponent,
                            float phong_scale, float phong_weight, vec3 rng,
+                           uint frame_index,
                            out EmissiveLightSample light_sample)
 {
     const uint maximum_candidates = LIGHT_CANDIDATE_COUNT;
@@ -121,6 +183,8 @@ bool sample_emissive_light(vec3 position, vec3 normal, uint zone_index,
     light_sample.pdfw = 0.0;
     light_sample.source_change = 0.0;
     light_sample.light_index = 0xffffffffu;
+    light_sample.list_index = 0xffffffffu;
+    light_sample.stats_slot = 0xffffffffu;
     if (light_control.x == 0u || light_control.y == 0u) return false;
     list_index = zone_index < light_control.w ?
         zone_index : light_control.y - 1u;
@@ -144,6 +208,11 @@ bool sample_emissive_light(vec3 position, vec3 normal, uint zone_index,
             candidate.positions[2], position, normal, view_direction,
             phong_exponent, phong_scale, phong_weight) *
             candidate.importance_radiance;
+
+        if (mass > 0.0) {
+            mass *= get_light_visibility_factor(
+                list_index, candidate.stats_slot, normal, frame_index);
+        }
 
         candidate_indices[candidate_count] = light_index;
         candidate_masses[candidate_count] = mass;
@@ -190,6 +259,8 @@ bool sample_emissive_light(vec3 position, vec3 normal, uint zone_index,
         light_sample.distance_to_light = distance_to_light;
         light_sample.pdfw = total_pdf;
         light_sample.light_index = selected_light;
+        light_sample.list_index = list_index;
+        light_sample.stats_slot = light.stats_slot;
         light_sample.source_change = light.source_change;
         light_sample.weighted_radiance = light.radiance * sqrt(light_cosine) /
             total_pdf;
