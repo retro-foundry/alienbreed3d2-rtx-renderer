@@ -71,6 +71,7 @@ void main()
     vec4 center_normal_roughness = imageLoad(g_normal_roughness, pixel);
     vec3 center_normal = safe_normalize(center_normal_roughness.xyz);
     float indirect_neighbor_luminance = 0.0;
+    float specular_neighbor_luminance = 0.0;
     float indirect_neighbor_count = 0.0;
     for (int y = -1; y <= 1; ++y) {
         for (int x = -1; x <= 1; ++x) {
@@ -78,6 +79,8 @@ void main()
             ivec2 p = clamp(pixel + ivec2(x, y), ivec2(0), size - ivec2(1));
             indirect_neighbor_luminance +=
                 luminance(imageLoad(current_indirect, p).rgb);
+            specular_neighbor_luminance +=
+                luminance(imageLoad(current_specular, p).rgb);
             indirect_neighbor_count += 1.0;
         }
     }
@@ -87,6 +90,18 @@ void main()
     if (indirect_luminance > maximum_indirect_luminance)
         indirect *= maximum_indirect_luminance /
             max(indirect_luminance, 1e-6);
+    /* The specular channel had no outlier bound at all, and unlike the
+     * indirect channel its history feeds back through the a-trous stage
+     * unfiltered, so one bright sample persisted instead of decaying. A
+     * genuine mirror reflection is spatially coherent - its neighbours are
+     * bright too, lifting the bound with it - whereas a single-sample
+     * outlier sits against dark neighbours and is clamped. */
+    float specular_luminance = luminance(specular);
+    float maximum_specular_luminance = indirect_neighbor_count > 0.0 ?
+        specular_neighbor_luminance * 2.0 / indirect_neighbor_count : 0.0;
+    if (specular_luminance > maximum_specular_luminance)
+        specular *= maximum_specular_luminance /
+            max(specular_luminance, 1e-6);
 
     /* 3x3 spatial moments of Q2RTX's HF/direct channel. */
     vec2 spatial_moments = vec2(0.0);

@@ -55,6 +55,18 @@ void main()
     vec3 base_reflectivity;
     get_reflectivity(albedo_indirect.rgb, properties.w,
                      diffuse_albedo, base_reflectivity);
+    /* Q2RTX asvgf_atrous.comp reconstructs specular for rough surfaces from
+     * the denoised low-frequency channel rather than a traced ray, because
+     * rough specular rays are too noisy to trace directly (see
+     * fake_specular_weight_for_roughness). This port has no spherical
+     * harmonics, so the filtered indirect irradiance stands in for the
+     * incoming distribution. The substitute carries no directionality, but it
+     * is smooth by construction, which is the point: it returns the energy
+     * that gating the rough specular ray removes without reintroducing
+     * single-sample outliers. The weight is the exact complement of the one
+     * applied to the traced ray, so the transition conserves energy. */
+    specular_demodulated += (indirect / M_PI) *
+        fake_specular_weight_for_roughness(normal_roughness.w);
     vec3 radiance = diffuse_albedo * ((direct + indirect) / M_PI) +
         specular_demodulated * max(base_reflectivity, vec3(0.01)) +
         properties.rgb;

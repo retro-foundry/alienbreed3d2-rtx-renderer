@@ -179,12 +179,24 @@ void main()
         normal_roughness.w, view, normal);
     bool water = uint(floor(motion.w)) == PRIMITIVE_WATER;
     if (water) specular_direction = reflect(-view, normal);
+    /* Q2RTX pt_fake_roughness_threshold: trace a real specular ray only for
+     * near-mirror surfaces. On a rough surface the GGX lobe is wide, so the
+     * single sample often lands somewhere far brighter than the lobe average
+     * and becomes an isolated very bright pixel - the sparkle that appears
+     * away from any directly visible light. Rougher surfaces take the
+     * denoised substitute added in compose.comp instead. Water keeps its
+     * mirror ray because that reflection is an authored surface feature
+     * rather than a BRDF lobe. */
+    float specular_ray_weight = water ? 1.0 :
+        1.0 - fake_specular_weight_for_roughness(normal_roughness.w);
     payload.hit = 0u;
-    payload.ray_cone_width = primary_half_cone_angle;
-    payload.ray_cone_distance = position_depth.w;
-    traceRayEXT(scene_top_level, gl_RayFlagsOpaqueEXT, 0xff,
-                0, 0, 0, position_depth.xyz + normal * RAY_ORIGIN_OFFSET,
-                RAY_TMIN, specular_direction, frame.projection.w, 0);
+    if (specular_ray_weight > 0.0) {
+        payload.ray_cone_width = primary_half_cone_angle;
+        payload.ray_cone_distance = position_depth.w;
+        traceRayEXT(scene_top_level, gl_RayFlagsOpaqueEXT, 0xff,
+                    0, 0, 0, position_depth.xyz + normal * RAY_ORIGIN_OFFSET,
+                    RAY_TMIN, specular_direction, frame.projection.w, 0);
+    }
     if (payload.hit != 0u) {
         vec3 diffuse_albedo;
         vec3 f0;
@@ -205,7 +217,8 @@ void main()
                 blue_noise_float(blue_noise, pixel, frame.render_control.x,
                                  frame.temporal_control.x, 24u)),
             specular_source_change) *
-            fresnel * mix(cosine, 1.0, 1.0 - normal_roughness.w);
+            fresnel * mix(cosine, 1.0, 1.0 - normal_roughness.w) *
+            specular_ray_weight;
         reflected_specular /= max(f0, vec3(0.01));
         atomicAdd(diagnostics.indirect_ray_hits, 1u);
     }

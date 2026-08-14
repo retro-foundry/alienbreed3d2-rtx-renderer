@@ -372,6 +372,20 @@ float direct_specular_weight_for_roughness(float roughness)
     return smoothstep(0.16, 0.20, roughness);
 }
 
+/* Q2RTX pt_fake_roughness_threshold (0.20): a real specular bounce ray is
+ * traced only for near-mirror surfaces. Rough surfaces scatter the ray across
+ * a wide lobe, so a single sample that lands on a bright surface becomes a
+ * lone very bright pixel - "We could do real specular for all materials, but
+ * that's just too noisy" (asvgf_atrous.comp). Above the threshold Q2RTX
+ * substitutes specular reconstructed from the already-denoised low-frequency
+ * irradiance, which this port approximates in compose.comp from the filtered
+ * indirect channel. The two weights are complementary, so no energy is lost
+ * across the transition. */
+float fake_specular_weight_for_roughness(float roughness)
+{
+    return smoothstep(0.20, 0.30, roughness);
+}
+
 /* Q2RTX light_lists.h spherical_tri_area, diffuse guidance form (the phong
  * weight is zero for the candidate pass we transplant): the sampling mass of
  * an emissive triangle is its solid angle from the shading point, with
