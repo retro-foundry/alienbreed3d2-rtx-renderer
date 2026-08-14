@@ -45,6 +45,11 @@ SPIR-V stages, generates the RTX material package from the supplied private
 inputs, and stages both beside the executable. An installed Vulkan SDK is not
 required.
 
+The ten runtime shader stages are intentionally recompiled and staged on every
+RTX host build. This keeps the SPIR-V ray-payload ABI synchronized with the C
+scene upload even when a multi-configuration generator retains stale custom-
+command outputs.
+
 Configure the host with `AB3D2_ENABLE_RTX=OFF` to omit the submodule renderer.
 The OpenGL/WebGL backend is independent of this repository.
 

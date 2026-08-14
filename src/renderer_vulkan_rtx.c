@@ -45,7 +45,7 @@ enum {
     RENDERER_VULKAN_RTX_DESCRIPTOR_BLUE_NOISE = 36,
     RENDERER_VULKAN_RTX_DESCRIPTOR_SKY = 37,
     RENDERER_VULKAN_RTX_DESCRIPTOR_COUNT = 38,
-    RENDERER_VULKAN_RTX_DIAGNOSTIC_COUNTER_COUNT = 7,
+    RENDERER_VULKAN_RTX_DIAGNOSTIC_COUNTER_COUNT = 8,
     RENDERER_VULKAN_RTX_HISTOGRAM_BIN_COUNT = 128,
     RENDERER_VULKAN_RTX_DIAGNOSTIC_WORD_COUNT =
         RENDERER_VULKAN_RTX_DIAGNOSTIC_COUNTER_COUNT +
@@ -123,6 +123,7 @@ struct RendererVulkanRtx {
     size_t last_indirect_light_coverage;
     size_t last_indirect_light_energy;
     size_t last_direct_light_energy;
+    size_t last_source_gouraud_energy;
     uint64_t last_view_weapon_rgb_checksum;
     uint64_t last_frame_rgb_checksum;
 };
@@ -1495,6 +1496,7 @@ int renderer_vulkan_rtx_present(RendererVulkanRtx *renderer,
     renderer->last_indirect_light_coverage = 0u;
     renderer->last_indirect_light_energy = 0u;
     renderer->last_direct_light_energy = 0u;
+    renderer->last_source_gouraud_energy = 0u;
     renderer->last_view_weapon_rgb_checksum = UINT64_C(0);
     renderer->last_frame_rgb_checksum = UINT64_C(0);
     result = vkWaitForFences(context->device, 1u, &context->frame_fence,
@@ -1824,6 +1826,8 @@ int renderer_vulkan_rtx_present(RendererVulkanRtx *renderer,
         renderer->last_indirect_light_coverage = ((const uint32_t *)mapped)[3u];
         renderer->last_indirect_light_energy = ((const uint32_t *)mapped)[4u];
         renderer->last_direct_light_energy = ((const uint32_t *)mapped)[6u];
+        renderer->last_source_gouraud_energy =
+            ((const uint32_t *)mapped)[7u];
         vkUnmapMemory(context->device, renderer->diagnostics.memory);
         renderer->last_ui_coverage = overlay_state.glyph_count;
     }
@@ -1863,6 +1867,12 @@ size_t renderer_vulkan_rtx_last_direct_light_energy(
     const RendererVulkanRtx *renderer)
 {
     return renderer ? renderer->last_direct_light_energy : 0u;
+}
+
+size_t renderer_vulkan_rtx_last_source_gouraud_energy(
+    const RendererVulkanRtx *renderer)
+{
+    return renderer ? renderer->last_source_gouraud_energy : 0u;
 }
 
 uint64_t renderer_vulkan_rtx_last_view_weapon_rgb_checksum(

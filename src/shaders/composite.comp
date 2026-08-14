@@ -40,6 +40,7 @@ layout(set = 0, binding = 10, std430) buffer DiagnosticCounters {
     uint indirect_light_energy;
     uint exposure_luminance;
     uint direct_light_energy;
+    uint source_gouraud_energy;
     uint exposure_histogram[128];
 } diagnostics;
 struct ViewWeaponTriangle {

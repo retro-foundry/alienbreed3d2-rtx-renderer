@@ -25,6 +25,7 @@ layout(set = 0, binding = 10, std430) buffer DiagnosticCounters {
     uint indirect_light_energy;
     uint exposure_luminance;
     uint direct_light_energy;
+    uint source_gouraud_energy;
     uint exposure_histogram[128];
 } diagnostics;
 layout(set = 0, binding = 17, std430) readonly buffer FrameUniform {
@@ -94,6 +95,11 @@ vec3 surface_radiance(SurfacePayload surface, vec3 direction_to_previous,
      * contributes as low-frequency irradiance at the secondary hit and is
      * never written to, or applied by, the primary G-buffer.
      */
+    vec3 source_radiance = diffuse_albedo *
+        surface.secondary_gouraud_irradiance / M_PI;
+    atomicAdd(diagnostics.source_gouraud_energy,
+        uint(clamp(ceil(luminance(source_radiance) * 256.0),
+                   0.0, 4096.0)));
     irradiance += vec3(surface.secondary_gouraud_irradiance);
     return surface.emissive + diffuse_albedo * irradiance / M_PI;
 }

@@ -39,6 +39,8 @@ size_t renderer_vulkan_rtx_last_indirect_light_energy(
     const RendererVulkanRtx *renderer);
 size_t renderer_vulkan_rtx_last_direct_light_energy(
     const RendererVulkanRtx *renderer);
+size_t renderer_vulkan_rtx_last_source_gouraud_energy(
+    const RendererVulkanRtx *renderer);
 uint64_t renderer_vulkan_rtx_last_view_weapon_rgb_checksum(
     const RendererVulkanRtx *renderer);
 uint64_t renderer_vulkan_rtx_last_frame_rgb_checksum(

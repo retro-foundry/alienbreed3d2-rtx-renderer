@@ -133,11 +133,13 @@ depth-aware parity composition paths.
 ## Validation
 
 Native tests cover settings, PBR sheet extraction/channel packing/factors,
-required-file metadata, tessellation endpoints/bounds/shared edges, exclusion
-of authored light from RTX vertices, emissive clipping/source-PVST lists, and
-PBR channel composition. The hidden RTX smoke runs all Levels A-P with real
-Vulkan shaders and checks secondary-ray intersections plus delivered,
-occludable emissive direct-light radiance in a PVST-visible fixture.
+required-file metadata, tessellation endpoints/bounds/shared edges,
+secondary-only authored-light conversion and PBR composition, emissive
+clipping/source-PVST lists, and PBR channel composition. The hidden RTX smoke
+runs all Levels A-P with freshly rebuilt Vulkan shaders and checks
+secondary-ray intersections, nonzero diffuse radiance from authored Gouraud
+secondary hits, plus delivered, occludable emissive direct-light radiance in a
+PVST-visible fixture.
 Allocation/topology coverage is also exercised at 1x and 8x world
 tessellation. The Vulkan context probe verifies actual KHR
 support. The normal OpenGL all-level smoke and a fresh Emscripten build remain

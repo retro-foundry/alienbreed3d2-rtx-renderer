@@ -73,30 +73,41 @@ function(ab3d2_attach_rtx_renderer)
   set(shader_source_dir "${AB3D2_RTX_MODULE_DIR}/src/shaders")
   set(shader_output_dir
       "${RTX_OUTPUT_ROOT}/rtx_shaders/${CMAKE_CFG_INTDIR}")
-  set(shader_outputs)
+  set(shader_stage_dir
+      "${RTX_OUTPUT_ROOT}/${CMAKE_CFG_INTDIR}/rtx_shaders")
+  set(shader_sources)
+  foreach(shader_name IN ITEMS
+          primary.rgen direct.rgen indirect.rgen primary.rmiss shadow.rmiss
+          primary.rchit temporal.comp atrous.comp compose.comp composite.comp)
+    list(APPEND shader_sources "${shader_source_dir}/${shader_name}")
+  endforeach()
+  # SPIR-V is part of the renderer's runtime ABI: ray-payload changes in an
+  # included GLSL file must never leave an older, still-valid module beside
+  # a newly linked host executable. Multi-config Visual Studio incremental
+  # tracking has retained such an output despite newer inputs, so this small
+  # shader set is deliberately rebuilt and staged on every RTX host build.
+  add_custom_target(ab3d2_rtx_shaders
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${shader_output_dir}"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${shader_stage_dir}"
+    DEPENDS glslang-standalone
+    SOURCES ${shader_sources}
+  )
   foreach(shader_name IN ITEMS
           primary.rgen direct.rgen indirect.rgen primary.rmiss shadow.rmiss
           primary.rchit temporal.comp atrous.comp compose.comp composite.comp)
     set(shader_source "${shader_source_dir}/${shader_name}")
     set(shader_output "${shader_output_dir}/${shader_name}.spv")
-    add_custom_command(
-      OUTPUT "${shader_output}"
-      COMMAND ${CMAKE_COMMAND} -E make_directory "${shader_output_dir}"
+    add_custom_command(TARGET ab3d2_rtx_shaders POST_BUILD
       COMMAND $<TARGET_FILE:glslang-standalone>
               --target-env vulkan1.2 --quiet
               -I"${shader_source_dir}"
               -V "${shader_source}" -o "${shader_output}"
-      MAIN_DEPENDENCY "${shader_source}"
-      DEPENDS glslang-standalone
-              "${shader_source_dir}/q2rtx_common.glsl"
-              "${shader_source_dir}/q2rtx_lights.glsl"
+      COMMAND ${CMAKE_COMMAND} -E copy_if_different
+              "${shader_output}"
+              "${shader_stage_dir}/${shader_name}.spv"
       VERBATIM
     )
-    list(APPEND shader_outputs "${shader_output}")
-    set_source_files_properties("${shader_source}"
-                                PROPERTIES VS_TOOL_OVERRIDE "None")
   endforeach()
-  add_custom_target(ab3d2_rtx_shaders DEPENDS ${shader_outputs})
 
   file(GLOB pbr_sheets CONFIGURE_DEPENDS
        "${RTX_MATERIAL_SOURCE_DIR}/*.png")
@@ -161,11 +172,8 @@ function(ab3d2_attach_rtx_renderer)
 
   add_custom_command(TARGET ${RTX_HOST_TARGET} POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_directory
-            "${RTX_OUTPUT_ROOT}/rtx_shaders/$<CONFIG>"
-            "$<TARGET_FILE_DIR:${RTX_HOST_TARGET}>/rtx_shaders"
-    COMMAND ${CMAKE_COMMAND} -E copy_directory
             "${RTX_OUTPUT_ROOT}/rtx_materials/$<CONFIG>"
             "$<TARGET_FILE_DIR:${RTX_HOST_TARGET}>/rtx_materials"
-    COMMENT "Stage Vulkan RTX shaders and material package"
+    COMMENT "Stage Vulkan RTX material package"
   )
 endfunction()
