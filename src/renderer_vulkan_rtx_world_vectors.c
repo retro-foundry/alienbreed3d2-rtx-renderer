@@ -37,14 +37,11 @@ static void renderer_vulkan_rtx_world_vectors_set_error(
     }
 }
 
-static float renderer_vulkan_rtx_world_vector_identity(uint32_t source_record_id)
+static uint32_t renderer_vulkan_rtx_world_vector_identity(
+    uint32_t source_record_id)
 {
-    uint32_t identity = UINT32_C(0x80000000) |
+    return UINT32_C(0x80000000) |
         (source_record_id & UINT32_C(0x7fffffff));
-    float packed;
-
-    memcpy(&packed, &identity, sizeof(packed));
-    return packed;
 }
 
 static void renderer_vulkan_rtx_world_vectors_set_result_error(
@@ -313,7 +310,10 @@ int renderer_vulkan_rtx_world_vectors_prepare(
     atlas_pixels = calloc((size_t)atlas_size * atlas_size, 4u);
     vectors->cpu.vertices = malloc(
         total_triangles * 3u * sizeof(*vectors->cpu.vertices));
-    if (!atlas_pixels || !vectors->cpu.vertices) {
+    vectors->cpu.vertex_identities = malloc(
+        total_triangles * 3u * sizeof(*vectors->cpu.vertex_identities));
+    if (!atlas_pixels || !vectors->cpu.vertices ||
+        !vectors->cpu.vertex_identities) {
         renderer_vulkan_rtx_world_vectors_set_error(
             error, error_size, "Vulkan RTX world vector output allocation failed");
         goto done;
@@ -372,7 +372,9 @@ int renderer_vulkan_rtx_world_vectors_prepare(
                     destination->previous_position_x = destination->position_x;
                     destination->previous_position_y = destination->position_y;
                     destination->previous_position_z = destination->position_z;
-                    destination->previous_reserved =
+                    destination->previous_secondary_gouraud_irradiance =
+                        destination->secondary_gouraud_irradiance;
+                    vectors->cpu.vertex_identities[vertex_index - 1u] =
                         renderer_vulkan_rtx_world_vector_identity(
                             instance_ids[mesh_index]);
                 }

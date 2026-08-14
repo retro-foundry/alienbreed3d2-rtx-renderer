@@ -7,10 +7,10 @@ GPLv2-or-later AB3D2 adaptation of Q2RTX ASVGF temporal reprojection
 bilinear history taps are validated by depth and normal, temporal moments
 blend toward 3x3 spatial moments, and the sparse low-frequency channel uses
 Q2RTX's neighbourhood deflicker before accumulation. Q2RTX's gradient antilag
-is deliberately not approximated from independently noisy samples; this
-scene has no reconstructed analytic source lights. Completed-frame Gouraud
-changes enter only the secondary channel, while geometry changes are handled
-by reprojection rejection/history invalidation.
+is not approximated from independently noisy emissive samples. The exact
+prior/current Gouraud values at each secondary hit instead provide a local
+antilag signal for only the indirect/reflection channels; geometry changes
+remain handled by reprojection rejection/history invalidation.
 Upstream commit f2526e9a165949f66e91e82f0d63aa7bb2567b4d.
 */
 #version 460
@@ -57,8 +57,12 @@ void main()
     }
 
     vec3 direct = imageLoad(current_direct, pixel).rgb;
-    vec3 indirect = imageLoad(current_indirect, pixel).rgb;
-    vec3 specular = imageLoad(current_specular, pixel).rgb;
+    vec4 indirect_sample = imageLoad(current_indirect, pixel);
+    vec4 specular_sample = imageLoad(current_specular, pixel);
+    vec3 indirect = indirect_sample.rgb;
+    vec3 specular = specular_sample.rgb;
+    float indirect_source_change = clamp(indirect_sample.a, 0.0, 1.0);
+    float specular_source_change = clamp(specular_sample.a, 0.0, 1.0);
 
     /* Q2RTX asvgf_lf.comp:deflicker_image limits a sparse LF outlier to twice
      * the mean of its eight neighbours before the wider bilateral filter. */
@@ -189,6 +193,9 @@ void main()
         float history_length = min(temporal_moments.z + 1.0, 256.0);
         float alpha_direct = max(0.02, 1.0 / history_length);
         float alpha_indirect = max(0.01, 1.0 / history_length);
+        /* A full wall shade-row change is 1/31 of the transported field. */
+        alpha_indirect = max(alpha_indirect,
+            clamp(indirect_source_change * 31.0, 0.0, 1.0));
         float alpha_moments = max(0.01, 1.0 / history_length);
         out_direct = mix(temporal_direct, direct, alpha_direct);
         out_indirect = mix(temporal_indirect, indirect, alpha_indirect);
@@ -212,6 +219,8 @@ void main()
             pow(1.0 - antilag_specular, 10.0) + 1.0, 256.0);
         float alpha_specular = max(0.01, 1.0 / specular_history);
         alpha_specular = mix(alpha_specular, 1.0, antilag_specular);
+        alpha_specular = max(alpha_specular,
+            clamp(specular_source_change * 31.0, 0.0, 1.0));
         out_specular = mix(
             temporal_specular.rgb, specular, alpha_specular);
         out_specular_history = specular_history;

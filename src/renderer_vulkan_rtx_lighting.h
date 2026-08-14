@@ -11,6 +11,10 @@ float renderer_vulkan_rtx_world_secondary_irradiance(
 /* Vector-model compilation has already converted its source shade row to 0..1. */
 float renderer_vulkan_rtx_vector_secondary_irradiance(float source_light);
 
+/* Temporal current-frame weight for an authored secondary-light change. */
+float renderer_vulkan_rtx_secondary_history_alpha(
+    float history_length, float source_irradiance_change);
+
 /* CPU oracle for indirect.rgen's secondary-hit diffuse surface response. */
 void renderer_vulkan_rtx_secondary_surface_radiance(
     const float albedo[3], const float traced_irradiance[3],

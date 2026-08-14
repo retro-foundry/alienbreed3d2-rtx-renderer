@@ -9,6 +9,12 @@
 #include <stdlib.h>
 #include <string.h>
 
+_Static_assert(sizeof(RendererVulkanRtxVertex) == 48u,
+               "RTX shader SceneVertex stride must remain 48 bytes");
+_Static_assert(offsetof(RendererVulkanRtxVertex,
+                        previous_secondary_gouraud_irradiance) == 44u,
+               "RTX previous Gouraud value must occupy previous_position.w");
+
 static void renderer_vulkan_rtx_scene_set_error(char *error, size_t error_size,
                                                 const char *message)
 {
@@ -24,14 +30,6 @@ static void renderer_vulkan_rtx_scene_set_result_error(
         (void)snprintf(error, error_size, "%s failed with VkResult %d",
                        operation, (int)result);
     }
-}
-
-static float renderer_vulkan_rtx_instance_identity(uint32_t identity)
-{
-    float packed;
-
-    memcpy(&packed, &identity, sizeof(packed));
-    return packed;
 }
 
 static uint64_t renderer_vulkan_rtx_scene_geometry_signature(
@@ -77,7 +75,37 @@ void renderer_vulkan_rtx_cpu_scene_destroy(RendererVulkanRtxCpuScene *scene)
         return;
     }
     free(scene->vertices);
+    free(scene->vertex_identities);
     memset(scene, 0, sizeof(*scene));
+}
+
+int renderer_vulkan_rtx_cpu_scene_link_previous(
+    RendererVulkanRtxCpuScene *current,
+    const RendererVulkanRtxCpuScene *previous)
+{
+    int compatible = 1;
+
+    if (!current || !previous || !current->vertices || !previous->vertices ||
+        !current->vertex_identities || !previous->vertex_identities ||
+        current->vertex_count != previous->vertex_count) {
+        return 0;
+    }
+    for (uint32_t index = 0u; index < current->vertex_count; ++index) {
+        if (current->vertex_identities[index] ==
+            previous->vertex_identities[index]) {
+            current->vertices[index].previous_position_x =
+                previous->vertices[index].position_x;
+            current->vertices[index].previous_position_y =
+                previous->vertices[index].position_y;
+            current->vertices[index].previous_position_z =
+                previous->vertices[index].position_z;
+            current->vertices[index].previous_secondary_gouraud_irradiance =
+                previous->vertices[index].secondary_gouraud_irradiance;
+        } else {
+            compatible = 0;
+        }
+    }
+    return compatible;
 }
 
 static int renderer_vulkan_rtx_flatten_world_filtered(
@@ -134,7 +162,8 @@ static int renderer_vulkan_rtx_flatten_world_filtered(
             }
         }
     }
-    if (total_vertex_count > SIZE_MAX / sizeof(*result.vertices)) {
+    if (total_vertex_count > SIZE_MAX / sizeof(*result.vertices) ||
+        total_vertex_count > SIZE_MAX / sizeof(*result.vertex_identities)) {
         renderer_vulkan_rtx_scene_set_error(
             error, error_size, "Vulkan RTX scene vertex count is too large");
         return 0;
@@ -147,13 +176,18 @@ static int renderer_vulkan_rtx_flatten_world_filtered(
         empty_scene = 1;
     }
     result.vertices = malloc(total_vertex_count * sizeof(*result.vertices));
-    if (!result.vertices) {
+    result.vertex_identities = malloc(
+        total_vertex_count * sizeof(*result.vertex_identities));
+    if (!result.vertices || !result.vertex_identities) {
+        renderer_vulkan_rtx_cpu_scene_destroy(&result);
         renderer_vulkan_rtx_scene_set_error(
             error, error_size, "Vulkan RTX world vertex allocation failed");
         return 0;
     }
     memset(result.vertices, 0,
            total_vertex_count * sizeof(*result.vertices));
+    memset(result.vertex_identities, 0,
+           total_vertex_count * sizeof(*result.vertex_identities));
     result.vertex_count = (uint32_t)total_vertex_count;
     if (empty_scene) {
         result.vertices[0].position_x = -1.0f;
@@ -254,13 +288,14 @@ static int renderer_vulkan_rtx_flatten_world_filtered(
                     destination->previous_position_x = destination->position_x;
                     destination->previous_position_y = destination->position_y;
                     destination->previous_position_z = destination->position_z;
-                    destination->previous_reserved =
-                        renderer_vulkan_rtx_instance_identity(
-                            (command->data.geometry_instance.mesh.acceleration_class ==
-                                 SCENE_ACCELERATION_CLASS_DYNAMIC ?
-                                 UINT32_C(0x40000000) : 0u) |
-                            (command->data.geometry_instance.source_instance_id &
-                             UINT32_C(0x3fffffff)));
+                    destination->previous_secondary_gouraud_irradiance =
+                        destination->secondary_gouraud_irradiance;
+                    result.vertex_identities[output_index - 1u] =
+                        (command->data.geometry_instance.mesh.acceleration_class ==
+                             SCENE_ACCELERATION_CLASS_DYNAMIC ?
+                             UINT32_C(0x40000000) : 0u) |
+                        (command->data.geometry_instance.source_instance_id &
+                         UINT32_C(0x3fffffff));
                 }
                 world_light_tessellation_mesh_release(&tessellated);
             }
@@ -404,12 +439,16 @@ int renderer_vulkan_rtx_scene_build(RendererVulkanContext *context,
     }
     if (additional && additional->vertex_count != 0u) {
         RendererVulkanRtxVertex *grown;
+        uint32_t *grown_identities;
         uint32_t old_count = parts[DYNAMIC_PART].vertex_count;
 
-        if (!additional->vertices || additional->vertex_count % 3u != 0u ||
+        if (!additional->vertices || !additional->vertex_identities ||
+            additional->vertex_count % 3u != 0u ||
             old_count > UINT32_MAX - additional->vertex_count ||
             (size_t)(old_count + additional->vertex_count) >
-                SIZE_MAX / sizeof(*grown)) {
+                SIZE_MAX / sizeof(*grown) ||
+            (size_t)(old_count + additional->vertex_count) >
+                SIZE_MAX / sizeof(*grown_identities)) {
             renderer_vulkan_rtx_scene_set_error(
                 error, error_size,
                 "Vulkan RTX additional scene geometry is invalid");
@@ -425,8 +464,22 @@ int renderer_vulkan_rtx_scene_build(RendererVulkanContext *context,
             goto fail_parts;
         }
         parts[DYNAMIC_PART].vertices = grown;
+        grown_identities = realloc(
+            parts[DYNAMIC_PART].vertex_identities,
+            (size_t)(old_count + additional->vertex_count) *
+                sizeof(*grown_identities));
+        if (!grown_identities) {
+            renderer_vulkan_rtx_scene_set_error(
+                error, error_size,
+                "Vulkan RTX additional identity allocation failed");
+            goto fail_parts;
+        }
+        parts[DYNAMIC_PART].vertex_identities = grown_identities;
         memcpy(parts[DYNAMIC_PART].vertices + old_count, additional->vertices,
                (size_t)additional->vertex_count * sizeof(*grown));
+        memcpy(parts[DYNAMIC_PART].vertex_identities + old_count,
+               additional->vertex_identities,
+               (size_t)additional->vertex_count * sizeof(*grown_identities));
         parts[DYNAMIC_PART].vertex_count =
             old_count + additional->vertex_count;
     }
@@ -440,7 +493,10 @@ int renderer_vulkan_rtx_scene_build(RendererVulkanContext *context,
         parts[DYNAMIC_PART].vertex_count;
     next_cpu.vertices = malloc(
         (size_t)total_vertex_count * sizeof(*next_cpu.vertices));
-    if (!next_cpu.vertices) {
+    next_cpu.vertex_identities = malloc(
+        (size_t)total_vertex_count * sizeof(*next_cpu.vertex_identities));
+    if (!next_cpu.vertices || !next_cpu.vertex_identities) {
+        renderer_vulkan_rtx_cpu_scene_destroy(&next_cpu);
         renderer_vulkan_rtx_scene_set_error(
             error, error_size, "Vulkan RTX split-scene allocation failed");
         goto fail_parts;
@@ -455,27 +511,21 @@ int renderer_vulkan_rtx_scene_build(RendererVulkanContext *context,
            parts[DYNAMIC_PART].vertices,
            (size_t)parts[DYNAMIC_PART].vertex_count *
                sizeof(*next_cpu.vertices));
+    memcpy(next_cpu.vertex_identities, parts[STATIC_PART].vertex_identities,
+           (size_t)parts[STATIC_PART].vertex_count *
+               sizeof(*next_cpu.vertex_identities));
+    memcpy(next_cpu.vertex_identities + part_offsets[DYNAMIC_PART],
+           parts[DYNAMIC_PART].vertex_identities,
+           (size_t)parts[DYNAMIC_PART].vertex_count *
+               sizeof(*next_cpu.vertex_identities));
     renderer_vulkan_rtx_cpu_scene_destroy(&parts[DYNAMIC_PART]);
     renderer_vulkan_rtx_cpu_scene_destroy(&parts[STATIC_PART]);
 
     if (scene->cpu.vertices &&
         scene->cpu.vertex_count == next_cpu.vertex_count &&
         scene->static_vertex_count == part_offsets[DYNAMIC_PART]) {
-        temporal_compatible = 1;
-        for (uint32_t index = 0u; index < next_cpu.vertex_count; ++index) {
-            if (memcmp(&next_cpu.vertices[index].previous_reserved,
-                       &scene->cpu.vertices[index].previous_reserved,
-                       sizeof(next_cpu.vertices[index].previous_reserved)) == 0) {
-                next_cpu.vertices[index].previous_position_x =
-                    scene->cpu.vertices[index].position_x;
-                next_cpu.vertices[index].previous_position_y =
-                    scene->cpu.vertices[index].position_y;
-                next_cpu.vertices[index].previous_position_z =
-                    scene->cpu.vertices[index].position_z;
-            } else {
-                temporal_compatible = 0;
-            }
-        }
+        temporal_compatible = renderer_vulkan_rtx_cpu_scene_link_previous(
+            &next_cpu, &scene->cpu);
     }
     signature_views[STATIC_PART].vertices = next_cpu.vertices;
     signature_views[STATIC_PART].vertex_count =

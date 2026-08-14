@@ -26,6 +26,22 @@ float renderer_vulkan_rtx_vector_secondary_irradiance(float source_light)
     return renderer_vulkan_rtx_clamp_unit(source_light);
 }
 
+float renderer_vulkan_rtx_secondary_history_alpha(
+    float history_length, float source_irradiance_change)
+{
+    float base_alpha;
+    float authored_change_alpha;
+
+    if (history_length < 1.0f) history_length = 1.0f;
+    base_alpha = 1.0f / history_length;
+    if (base_alpha < 0.01f) base_alpha = 0.01f;
+    /* A full wall shade-row change is 1/31 of the transported field. */
+    authored_change_alpha = renderer_vulkan_rtx_clamp_unit(
+        source_irradiance_change * 31.0f);
+    return base_alpha > authored_change_alpha ?
+        base_alpha : authored_change_alpha;
+}
+
 void renderer_vulkan_rtx_secondary_surface_radiance(
     const float albedo[3], const float traced_irradiance[3],
     float source_irradiance, const float emissive[3],

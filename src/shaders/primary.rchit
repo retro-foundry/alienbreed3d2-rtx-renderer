@@ -112,6 +112,11 @@ void main()
         vertices[base + 1u].position.w * barycentric.y +
         vertices[base + 2u].position.w * barycentric.z,
         0.0, 1.0);
+    payload.previous_secondary_gouraud_irradiance = clamp(
+        vertices[base].previous_position.w * barycentric.x +
+        vertices[base + 1u].previous_position.w * barycentric.y +
+        vertices[base + 2u].previous_position.w * barycentric.z,
+        0.0, 1.0);
     payload.normal = normal;
     payload.roughness = vector_model ? 0.72 :
         clamp(base_sample.a, 0.04, 1.0);

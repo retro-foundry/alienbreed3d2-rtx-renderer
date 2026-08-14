@@ -21,7 +21,8 @@ typedef struct {
     float previous_position_x;
     float previous_position_y;
     float previous_position_z;
-    float previous_reserved;
+    /* Prior presentation Gouraud value for secondary-light temporal antilag. */
+    float previous_secondary_gouraud_irradiance;
 } RendererVulkanRtxVertex;
 
 enum {
@@ -34,6 +35,8 @@ enum {
 typedef struct {
     RendererVulkanRtxVertex *vertices;
     uint32_t vertex_count;
+    /* CPU-only stable source-instance identities; never uploaded to shaders. */
+    uint32_t *vertex_identities;
 } RendererVulkanRtxCpuScene;
 
 typedef struct {
@@ -61,6 +64,9 @@ int renderer_vulkan_rtx_flatten_world(const SceneFrame *frame,
                                       RendererVulkanRtxCpuScene *out_scene,
                                       char *error, size_t error_size);
 void renderer_vulkan_rtx_cpu_scene_destroy(RendererVulkanRtxCpuScene *scene);
+int renderer_vulkan_rtx_cpu_scene_link_previous(
+    RendererVulkanRtxCpuScene *current,
+    const RendererVulkanRtxCpuScene *previous);
 
 int renderer_vulkan_rtx_scene_build(RendererVulkanContext *context,
                                     RendererVulkanRtxScene *scene,

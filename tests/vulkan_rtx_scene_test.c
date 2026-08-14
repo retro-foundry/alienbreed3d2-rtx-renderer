@@ -92,17 +92,59 @@ int main(void)
             nearly_equal(vertex->position_y, -1.0f) &&
             nearly_equal(vertex->secondary_gouraud_irradiance, 0.0f);
     }
-    renderer_vulkan_rtx_cpu_scene_destroy(&scene);
     if (!found_top || !found_bottom) {
         fprintf(stderr,
                 "RTX world conversion did not retain source coordinates\n");
+        renderer_vulkan_rtx_cpu_scene_destroy(&scene);
         return 1;
     }
     if (!found_bright_corner || !found_dark_corner) {
         fprintf(stderr,
                 "RTX world conversion did not preserve Gouraud endpoints\n");
+        renderer_vulkan_rtx_cpu_scene_destroy(&scene);
         return 1;
     }
+    {
+        RendererVulkanRtxCpuScene animated_scene = {0};
+        int saw_changed_gouraud = 0;
+
+        for (uint32_t index = 0u; index < 6u; ++index)
+            ++wall_vertices[index].source_light_level;
+        if (!renderer_vulkan_rtx_flatten_world(
+                &frame, 2u, &animated_scene, error, sizeof(error)) ||
+            !renderer_vulkan_rtx_cpu_scene_link_previous(
+                &animated_scene, &scene)) {
+            fprintf(stderr,
+                    "RTX animated Gouraud history linkage failed: %s\n",
+                    error);
+            renderer_vulkan_rtx_cpu_scene_destroy(&animated_scene);
+            renderer_vulkan_rtx_cpu_scene_destroy(&scene);
+            return 1;
+        }
+        for (uint32_t index = 0u; index < scene.vertex_count; ++index) {
+            if (!nearly_equal(
+                    animated_scene.vertices[index]
+                        .previous_secondary_gouraud_irradiance,
+                    scene.vertices[index].secondary_gouraud_irradiance)) {
+                fprintf(stderr,
+                        "RTX animated Gouraud lost its prior presentation value\n");
+                renderer_vulkan_rtx_cpu_scene_destroy(&animated_scene);
+                renderer_vulkan_rtx_cpu_scene_destroy(&scene);
+                return 1;
+            }
+            saw_changed_gouraud |= !nearly_equal(
+                animated_scene.vertices[index].secondary_gouraud_irradiance,
+                scene.vertices[index].secondary_gouraud_irradiance);
+        }
+        renderer_vulkan_rtx_cpu_scene_destroy(&animated_scene);
+        if (!saw_changed_gouraud) {
+            fprintf(stderr,
+                    "RTX animated Gouraud did not reach the next secondary field\n");
+            renderer_vulkan_rtx_cpu_scene_destroy(&scene);
+            return 1;
+        }
+    }
+    renderer_vulkan_rtx_cpu_scene_destroy(&scene);
     if (!nearly_equal(renderer_vulkan_rtx_world_secondary_irradiance(
                           315.5f, 1), 0.5f) ||
         !nearly_equal(renderer_vulkan_rtx_world_secondary_irradiance(
@@ -114,7 +156,15 @@ int main(void)
         !nearly_equal(renderer_vulkan_rtx_vector_secondary_irradiance(
                           -0.25f), 0.0f) ||
         !nearly_equal(renderer_vulkan_rtx_vector_secondary_irradiance(
-                          1.25f), 1.0f)) {
+                          1.25f), 1.0f) ||
+        !nearly_equal(renderer_vulkan_rtx_secondary_history_alpha(
+                          256.0f, 0.0f), 0.01f) ||
+        !nearly_equal(renderer_vulkan_rtx_secondary_history_alpha(
+                          4.0f, 0.0f), 0.25f) ||
+        !nearly_equal(renderer_vulkan_rtx_secondary_history_alpha(
+                          256.0f, 0.5f / 31.0f), 0.5f) ||
+        !nearly_equal(renderer_vulkan_rtx_secondary_history_alpha(
+                          256.0f, 1.0f / 31.0f), 1.0f)) {
         fprintf(stderr, "RTX source Gouraud conversion is inconsistent\n");
         return 1;
     }
@@ -177,7 +227,8 @@ int main(void)
             {0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 6u, 0u}
         };
         RendererVulkanRtxCpuScene light_scene = {
-            light_vertices, 3u
+            .vertices = light_vertices,
+            .vertex_count = 3u
         };
         RendererVulkanRtxLightUpload upload = {0};
 

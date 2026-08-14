@@ -37,7 +37,9 @@ Each RTX presentation executes these ordered stages:
    indirect, and specular channels independently. Reprojection uses prior
    depth and packed prior normals; direct filtering uses temporal luminance
    moments, while sparse indirect uses Q2RTX's deflicker and wider
-   depth/normal-guided low-frequency weights.
+   depth/normal-guided low-frequency weights. The exact current/prior Gouraud
+   values at a secondary hit supply local authored-light antilag to the
+   indirect/reflection histories only.
 5. PBR composition applies diffuse irradiance to albedo once and adds
    demodulated specular/emissive response. TAAU is followed by Q2RTX's
    log-luminance histogram and Reinhard auto-exposure, then depth-aware bitmap
@@ -74,6 +76,15 @@ cast an additional direct-light shadow, and is never normalized per frame.
 The authoritative 50 Hz light controls, completed-frame interpolation, and
 presentation tessellation therefore affect only returned secondary radiance.
 The AB3D2 sky remains a backdrop and does not illuminate the scene.
+
+Each uploaded vertex retains the preceding presentation's Gouraud value in
+the otherwise unused W component of its previous-position record. Stable
+source-instance identities remain CPU-only and link that history without
+changing the shader vertex stride. A secondary hit interpolates both values;
+their difference raises only that sample's indirect or reflected current-frame
+temporal weight in the original 31-step wall shade scale. Animated authored
+light therefore responds over its interpolated source interval without a
+whole-frame history reset or any primary-surface ambient term.
 
 ## Materials and scene data
 
@@ -135,7 +146,8 @@ depth-aware parity composition paths.
 Native tests cover settings, PBR sheet extraction/channel packing/factors,
 required-file metadata, tessellation endpoints/bounds/shared edges,
 secondary-only authored-light conversion and PBR composition, emissive
-clipping/source-PVST lists, and PBR channel composition. The hidden RTX smoke
+clipping/source-PVST lists, animated current/prior secondary-field linkage and
+temporal response, and PBR channel composition. The hidden RTX smoke
 runs all Levels A-P with freshly rebuilt Vulkan shaders and checks
 secondary-ray intersections, nonzero diffuse radiance from authored Gouraud
 secondary hits, plus delivered, occludable emissive direct-light radiance in a
