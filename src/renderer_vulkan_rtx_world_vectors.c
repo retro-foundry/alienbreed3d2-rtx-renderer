@@ -1,5 +1,6 @@
 #include "renderer_vulkan_rtx_world_vectors.h"
 
+#include "renderer_vulkan_rtx_lighting.h"
 #include "source_vector_model_scene.h"
 
 #include <stdio.h>
@@ -352,7 +353,9 @@ int renderer_vulkan_rtx_world_vectors_prepare(
                     destination->position_x = source->x;
                     destination->position_y = source->y;
                     destination->position_z = source->z;
-                    destination->position_padding = 0.0f;
+                    destination->secondary_gouraud_irradiance =
+                        renderer_vulkan_rtx_vector_secondary_irradiance(
+                            source->source_light);
                     destination->texture_u =
                         (position->x + source->u * material->width) /
                         (float)atlas_size;

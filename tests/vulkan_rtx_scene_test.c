@@ -38,6 +38,8 @@ int main(void)
     char error[256] = {0};
     int found_top = 0;
     int found_bottom = 0;
+    int found_bright_corner = 0;
+    int found_dark_corner = 0;
 
     surface.geometry.vertices = wall_vertices;
     surface.geometry.vertex_count = 6u;
@@ -72,20 +74,74 @@ int main(void)
     for (uint32_t index = 0u; index < scene.vertex_count; ++index) {
         const RendererVulkanRtxVertex *vertex = &scene.vertices[index];
 
-        if (!nearly_equal(vertex->position_padding, 0.0f)) {
+        if (vertex->secondary_gouraud_irradiance < 0.0f ||
+            vertex->secondary_gouraud_irradiance > 1.0f) {
             fprintf(stderr,
-                    "RTX world conversion retained an authored-light input\n");
+                    "RTX world secondary Gouraud value is out of bounds\n");
             renderer_vulkan_rtx_cpu_scene_destroy(&scene);
             return 1;
         }
         found_top |= nearly_equal(vertex->position_y, 0.0f);
         found_bottom |= nearly_equal(vertex->position_y, -1.0f);
+        found_bright_corner |=
+            nearly_equal(vertex->position_x, 0.0f) &&
+            nearly_equal(vertex->position_y, 0.0f) &&
+            nearly_equal(vertex->secondary_gouraud_irradiance, 1.0f);
+        found_dark_corner |=
+            nearly_equal(vertex->position_x, 64.0f) &&
+            nearly_equal(vertex->position_y, -1.0f) &&
+            nearly_equal(vertex->secondary_gouraud_irradiance, 0.0f);
     }
     renderer_vulkan_rtx_cpu_scene_destroy(&scene);
     if (!found_top || !found_bottom) {
         fprintf(stderr,
                 "RTX world conversion did not retain source coordinates\n");
         return 1;
+    }
+    if (!found_bright_corner || !found_dark_corner) {
+        fprintf(stderr,
+                "RTX world conversion did not preserve Gouraud endpoints\n");
+        return 1;
+    }
+    if (!nearly_equal(renderer_vulkan_rtx_world_secondary_irradiance(
+                          315.5f, 1), 0.5f) ||
+        !nearly_equal(renderer_vulkan_rtx_world_secondary_irradiance(
+                          315.0f, 0), 0.5f) ||
+        !nearly_equal(renderer_vulkan_rtx_world_secondary_irradiance(
+                          299.0f, 1), 1.0f) ||
+        !nearly_equal(renderer_vulkan_rtx_world_secondary_irradiance(
+                          400.0f, 0), 0.0f) ||
+        !nearly_equal(renderer_vulkan_rtx_vector_secondary_irradiance(
+                          -0.25f), 0.0f) ||
+        !nearly_equal(renderer_vulkan_rtx_vector_secondary_irradiance(
+                          1.25f), 1.0f)) {
+        fprintf(stderr, "RTX source Gouraud conversion is inconsistent\n");
+        return 1;
+    }
+    {
+        const float albedo[3] = {0.25f, 0.5f, 1.0f};
+        const float no_irradiance[3] = {0.0f, 0.0f, 0.0f};
+        const float no_emissive[3] = {0.0f, 0.0f, 0.0f};
+        float secondary[3];
+        float primary[3];
+
+        renderer_vulkan_rtx_secondary_surface_radiance(
+            albedo, no_irradiance, 1.0f, no_emissive, secondary);
+        renderer_vulkan_rtx_compose_channels(
+            albedo, no_irradiance, no_irradiance, no_irradiance, primary);
+        if (!nearly_equal(secondary[0],
+                          0.25f / 3.14159265358979323846f) ||
+            !nearly_equal(secondary[1],
+                          0.5f / 3.14159265358979323846f) ||
+            !nearly_equal(secondary[2],
+                          1.0f / 3.14159265358979323846f) ||
+            !nearly_equal(primary[0], 0.0f) ||
+            !nearly_equal(primary[1], 0.0f) ||
+            !nearly_equal(primary[2], 0.0f)) {
+            fprintf(stderr,
+                    "RTX Gouraud field escaped the secondary-hit response\n");
+            return 1;
+        }
     }
     {
         const float albedo[3] = {0.25f, 0.5f, 1.0f};

@@ -18,6 +18,11 @@ interfaces. It also supplies paths to its PBR sheets, bitmap fonts, and original
 floor/palette data when configuring the material package. No AB3D2 game assets
 are stored here.
 
+The host's interpolated Amiga Gouraud field is carried as low-frequency
+irradiance for secondary ray hits only. Primary material visibility and direct
+lighting remain PBR/emissive driven; authored brightness is not multiplied
+directly into visible geometry.
+
 Add this repository as a subdirectory and call `ab3d2_attach_rtx_renderer`:
 
 ```cmake
@@ -54,4 +59,3 @@ python tools/test_rtx_material_builders.py
 
 The host project also builds the Vulkan probe, context smoke test, and scene
 test from this repository.
-

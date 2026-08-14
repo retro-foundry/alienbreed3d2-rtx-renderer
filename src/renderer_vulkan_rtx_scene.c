@@ -1,5 +1,6 @@
 #include "renderer_vulkan_rtx_scene.h"
 
+#include "renderer_vulkan_rtx_lighting.h"
 #include "renderer_vulkan_rtx_materials.h"
 #include "world_light_tessellation.h"
 
@@ -238,7 +239,11 @@ static int renderer_vulkan_rtx_flatten_world_filtered(
                     destination->position_x = source->position_x;
                     destination->position_y = -source->position_y / 128.0f;
                     destination->position_z = source->position_z;
-                    destination->position_padding = 0.0f;
+                    destination->secondary_gouraud_irradiance =
+                        renderer_vulkan_rtx_world_secondary_irradiance(
+                            source->source_light_level,
+                            geometry->primitive ==
+                                SCENE_GEOMETRY_PRIMITIVE_WALL);
                     destination->texture_u =
                         (texture_u_offset + source->texture_u) * texture_u_scale;
                     destination->texture_v = source->texture_v * texture_v_scale;

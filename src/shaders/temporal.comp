@@ -8,8 +8,9 @@ bilinear history taps are validated by depth and normal, temporal moments
 blend toward 3x3 spatial moments, and the sparse low-frequency channel uses
 Q2RTX's neighbourhood deflicker before accumulation. Q2RTX's gradient antilag
 is deliberately not approximated from independently noisy samples; this
-emissive-only scene has no analytic light animation, and geometry changes are
-handled by reprojection rejection/history invalidation.
+scene has no reconstructed analytic source lights. Completed-frame Gouraud
+changes enter only the secondary channel, while geometry changes are handled
+by reprojection rejection/history invalidation.
 Upstream commit f2526e9a165949f66e91e82f0d63aa7bb2567b4d.
 */
 #version 460

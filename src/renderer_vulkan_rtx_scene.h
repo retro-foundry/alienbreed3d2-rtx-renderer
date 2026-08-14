@@ -11,8 +11,8 @@ typedef struct {
     float position_x;
     float position_y;
     float position_z;
-    /* Explicit zero padding: RTX lighting comes only from emissive materials. */
-    float position_padding;
+    /* Authored Gouraud irradiance sampled only after a secondary ray hit. */
+    float secondary_gouraud_irradiance;
     float texture_u;
     float texture_v;
     uint32_t material_layer;

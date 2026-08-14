@@ -88,6 +88,13 @@ vec3 surface_radiance(SurfacePayload surface, vec3 direction_to_previous,
 
     get_reflectivity(surface.albedo, surface.metalness,
                      diffuse_albedo, f0);
+    /*
+     * This routine is reached only after indirect.rgen has traced a bounce,
+     * reflection, or refraction ray.  The Amiga Gouraud field therefore
+     * contributes as low-frequency irradiance at the secondary hit and is
+     * never written to, or applied by, the primary G-buffer.
+     */
+    irradiance += vec3(surface.secondary_gouraud_irradiance);
     return surface.emissive + diffuse_albedo * irradiance / M_PI;
 }
 

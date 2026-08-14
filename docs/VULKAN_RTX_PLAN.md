@@ -29,8 +29,10 @@ Each RTX presentation executes these ordered stages:
 3. A diffuse bounce plus GGX-VNDF reflection ray produces low-frequency
    indirect and specular channels. Every secondary surface performs the same
    PVST-constrained emissive next-event estimate; emissive hits remain visible
-   directly. Water uses the same reflection/refraction path while retaining
-   source geometry, animation, and scroll.
+   directly. The interpolated Amiga Gouraud field is evaluated only at these
+   secondary hits and contributes through that hit surface's diffuse BRDF.
+   Water uses the same reflection/refraction path while retaining source
+   geometry, animation, and scroll.
 4. Temporal reprojection and four edge-aware a-trous passes filter direct,
    indirect, and specular channels independently. Reprojection uses prior
    depth and packed prior normals; direct filtering uses temporal luminance
@@ -48,20 +50,30 @@ feedback adjusts the internal extent between 50% and 100% toward
 `rtx_target_fps` (60 by default) while the output remains at desktop size.
 `rtx_debug_view` exposes every material and lighting channel plus variance.
 
-## Emissive-only lighting contract
+## Secondary-only Gouraud lighting contract
 
-RTX world and vector lighting does not consume AB3D2's authored brightness.
-`SceneVertex.source_light_level`, the completed-frame brightness interpolation,
-and the `hires.s:donetalking`/`allinzone`/`whythehell` and
-`newanims.s:brightanim` controls remain authoritative for gameplay and the
-OpenGL parity renderer, but the RTX upload writes no irradiance value and its
-ray payload contains no authored-light channel.
+RTX world upload retains the completed-frame, tessellated
+`SceneVertex.source_light_level` field. It converts the Amiga 300-centred
+palette-row coordinate to a bounded irradiance scalar with the original
+32-row wall and 31-row floor/ceiling ranges. It deliberately omits the
+camera-depth shade term: a secondary hit has no valid primary-camera depth.
+World vector models retain the 0--1 Gouraud response already decoded from
+`objdrawhires.s:doapoly` and `gotlurvelyshading`.
 
-All traced direct, diffuse-bounce, reflection, and refraction radiance comes
-from emissive PBR textures and their authored material intensity. There is no
-ambient/L0 seed, analytic reconstruction of source lights, per-frame
-normalization, or source brightness multiplied into albedo. The AB3D2 sky
-remains a backdrop and does not illuminate the scene.
+That scalar occupies the unused `SceneVertex.position.w` transport slot and is
+barycentrically interpolated into the ray payload. Primary visibility does not
+write it to any G-buffer, direct lighting cannot read it, and final composition
+has no authored-light input. It is consumed only by `indirect.rgen` after a
+diffuse, reflection, or refraction ray hits a surface. At that secondary hit it
+is treated as low-frequency irradiance and applied once through the hit
+surface's diffuse BRDF; it is not pre-multiplied into material albedo.
+
+Emissive PBR polygons remain the only physical direct lights and retain traced
+visibility. The Gouraud field is not converted into analytic lights, does not
+cast an additional direct-light shadow, and is never normalized per frame.
+The authoritative 50 Hz light controls, completed-frame interpolation, and
+presentation tessellation therefore affect only returned secondary radiance.
+The AB3D2 sky remains a backdrop and does not illuminate the scene.
 
 ## Materials and scene data
 

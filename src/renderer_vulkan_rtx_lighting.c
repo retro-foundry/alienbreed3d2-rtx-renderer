@@ -2,6 +2,44 @@
 
 #define AB3D2_RTX_PI 3.14159265358979323846f
 
+static float renderer_vulkan_rtx_clamp_unit(float value)
+{
+    if (value < 0.0f) return 0.0f;
+    if (value > 1.0f) return 1.0f;
+    return value;
+}
+
+float renderer_vulkan_rtx_world_secondary_irradiance(
+    float source_light_level, int wall)
+{
+    const float shade_row_count = wall ? 32.0f : 31.0f;
+    const float maximum_shade = shade_row_count - 1.0f;
+    float shade = source_light_level - 300.0f;
+
+    if (shade < 0.0f) shade = 0.0f;
+    if (shade > maximum_shade) shade = maximum_shade;
+    return 1.0f - shade / maximum_shade;
+}
+
+float renderer_vulkan_rtx_vector_secondary_irradiance(float source_light)
+{
+    return renderer_vulkan_rtx_clamp_unit(source_light);
+}
+
+void renderer_vulkan_rtx_secondary_surface_radiance(
+    const float albedo[3], const float traced_irradiance[3],
+    float source_irradiance, const float emissive[3],
+    float out_radiance[3])
+{
+    float source = renderer_vulkan_rtx_clamp_unit(source_irradiance);
+
+    for (unsigned component = 0u; component < 3u; ++component) {
+        out_radiance[component] = emissive[component] +
+            albedo[component] *
+                (traced_irradiance[component] + source) / AB3D2_RTX_PI;
+    }
+}
+
 void renderer_vulkan_rtx_compose_channels(
     const float albedo[3], const float direct_irradiance[3],
     const float indirect_irradiance[3], const float specular_radiance[3],

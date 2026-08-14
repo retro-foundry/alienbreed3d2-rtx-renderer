@@ -65,6 +65,7 @@ struct SurfacePayload {
     uint material_layer;
     float ray_cone_width;
     float ray_cone_distance;
+    float secondary_gouraud_irradiance;
 };
 
 struct FrameState {
