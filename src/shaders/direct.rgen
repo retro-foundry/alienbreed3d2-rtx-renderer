@@ -48,6 +48,7 @@ void main()
     vec4 position_depth = imageLoad(g_position_depth, pixel);
     vec3 diffuse = vec3(0.0);
     vec3 specular = vec3(0.0);
+    float source_change = 0.0;
 
     if (position_depth.w < frame.projection.w) {
         vec4 albedo_indirect = imageLoad(g_albedo, pixel);
@@ -119,14 +120,15 @@ void main()
                             normalize(position_depth.xyz - frame.origin.xyz),
                             light.direction, normal, normal_roughness.w,
                             f0, motion.z) / max(f0, vec3(0.01));
+                    source_change = light.source_change;
                 }
             }
         }
     }
     diffuse = clamp_output(diffuse);
     specular = clamp_output(specular);
-    imageStore(direct_lighting, pixel, vec4(diffuse, luminance(diffuse)));
-    imageStore(specular_lighting, pixel, vec4(specular, luminance(specular)));
+    imageStore(direct_lighting, pixel, vec4(diffuse, source_change));
+    imageStore(specular_lighting, pixel, vec4(specular, source_change));
     atomicAdd(diagnostics.direct_light_energy,
               uint(clamp(ceil(luminance(diffuse + specular) * 16.0),
                          0.0, 4096.0)));

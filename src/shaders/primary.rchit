@@ -134,13 +134,18 @@ void main()
     payload.albedo = clamp(base_sample.rgb * factors.factors.x,
                            vec3(0.0), vec3(4.0));
     payload.metalness = vector_model ? 0.0 : clamp(normal_sample.a, 0.0, 1.0);
-    payload.emissive = vector_model ?
+    vec3 raw_emissive = vector_model ?
         (((primitive_flags & VERTEX_FLAG_ADDITIVE) != 0u) ?
             base_sample.rgb : vec3(0.0)) :
         textureGrad(emissive_materials,
                     vec3(fract(uv), float(layer)),
                     texture_gradient_1, texture_gradient_2).rgb *
             factors.factors.w;
+    payload.emissive = raw_emissive *
+        payload.secondary_gouraud_irradiance;
+    payload.emissive_source_change = luminance(raw_emissive) > 0.0 ?
+        abs(payload.secondary_gouraud_irradiance -
+            payload.previous_secondary_gouraud_irradiance) : 0.0;
     payload.specular_factor = vector_model ? 0.35 : factors.factors.y;
     payload.primitive_flags = primitive_flags;
     payload.material_flags = vector_model ? 0u : factors.control.x;

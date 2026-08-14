@@ -42,15 +42,30 @@ float renderer_vulkan_rtx_secondary_history_alpha(
         base_alpha : authored_change_alpha;
 }
 
+void renderer_vulkan_rtx_authored_emissive_radiance(
+    const float emissive[3], float source_irradiance,
+    float out_radiance[3])
+{
+    float source = renderer_vulkan_rtx_clamp_unit(source_irradiance);
+
+    for (unsigned component = 0u; component < 3u; ++component) {
+        out_radiance[component] = emissive[component] * source;
+    }
+}
+
 void renderer_vulkan_rtx_secondary_surface_radiance(
     const float albedo[3], const float traced_irradiance[3],
     float source_irradiance, const float emissive[3],
     float out_radiance[3])
 {
     float source = renderer_vulkan_rtx_clamp_unit(source_irradiance);
+    float authored_emissive[3];
+
+    renderer_vulkan_rtx_authored_emissive_radiance(
+        emissive, source, authored_emissive);
 
     for (unsigned component = 0u; component < 3u; ++component) {
-        out_radiance[component] = emissive[component] +
+        out_radiance[component] = authored_emissive[component] +
             albedo[component] *
                 (traced_irradiance[component] + source) / AB3D2_RTX_PI;
     }

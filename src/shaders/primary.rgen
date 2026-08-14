@@ -76,5 +76,7 @@ void main()
                vec4(payload.emissive, payload.metalness));
     imageStore(g_motion, pixel,
                vec4(previous_uv - current_uv, payload.specular_factor,
-                    float(payload.primitive_flags & 0xffu)));
+                    float(payload.primitive_flags & 0xffu) +
+                        clamp(payload.emissive_source_change, 0.0, 1.0) *
+                            0.5));
 }

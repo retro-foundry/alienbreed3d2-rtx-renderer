@@ -22,11 +22,14 @@ f2526e9a165949f66e91e82f0d63aa7bb2567b4d.
 typedef struct {
     float position[3];
     float texture[2];
+    float current_emissive_scale;
+    float previous_emissive_scale;
 } RendererVulkanRtxLightVertex;
 
 typedef struct {
     float position[3][3];
     float radiance[3];
+    float source_change;
     uint16_t zone_index;
 } RendererVulkanRtxLight;
 
@@ -64,12 +67,16 @@ static int renderer_vulkan_rtx_light_append(
     const RendererVulkanRtxLightVertex *a,
     const RendererVulkanRtxLightVertex *b,
     const RendererVulkanRtxLightVertex *c,
-    const float radiance[3], uint16_t zone_index,
+    const float base_radiance[3], uint16_t zone_index,
     char *error, size_t error_size)
 {
     RendererVulkanRtxLight *light;
     float area = renderer_vulkan_rtx_light_area(
         a->position, b->position, c->position);
+    float current_scale = (a->current_emissive_scale +
+        b->current_emissive_scale + c->current_emissive_scale) / 3.0f;
+    float previous_scale = (a->previous_emissive_scale +
+        b->previous_emissive_scale + c->previous_emissive_scale) / 3.0f;
 
     if (area <= 1e-6f) {
         return 1;
@@ -100,8 +107,9 @@ static int renderer_vulkan_rtx_light_append(
         light->position[0][axis] = a->position[axis];
         light->position[1][axis] = b->position[axis];
         light->position[2][axis] = c->position[axis];
-        light->radiance[axis] = radiance[axis];
+        light->radiance[axis] = base_radiance[axis] * current_scale;
     }
+    light->source_change = fabsf(current_scale - previous_scale);
     light->zone_index = zone_index;
     return 1;
 }
@@ -125,6 +133,10 @@ static RendererVulkanRtxLightVertex renderer_vulkan_rtx_light_intersection(
         result.texture[axis] = a->texture[axis] +
             (b->texture[axis] - a->texture[axis]) * alpha;
     }
+    result.current_emissive_scale = a->current_emissive_scale +
+        (b->current_emissive_scale - a->current_emissive_scale) * alpha;
+    result.previous_emissive_scale = a->previous_emissive_scale +
+        (b->previous_emissive_scale - a->previous_emissive_scale) * alpha;
     return result;
 }
 
@@ -177,6 +189,10 @@ static int renderer_vulkan_rtx_light_clip_triangle(
         original[index].position[2] = vertices[index].position_z;
         original[index].texture[0] = vertices[index].texture_u;
         original[index].texture[1] = vertices[index].texture_v;
+        original[index].current_emissive_scale =
+            vertices[index].secondary_gouraud_irradiance;
+        original[index].previous_emissive_scale =
+            vertices[index].previous_secondary_gouraud_irradiance;
         for (uint32_t axis = 0u; axis < 2u; ++axis) {
             uv_minimum[axis] = fminf(
                 uv_minimum[axis], original[index].texture[axis]);
@@ -411,6 +427,8 @@ int renderer_vulkan_rtx_lights_build(
             renderer_vulkan_rtx_light_store_float(
                 &words[base + 12u + axis], light->radiance[axis]);
         }
+        renderer_vulkan_rtx_light_store_float(
+            &words[base + 15u], light->source_change);
     }
     {
         size_t list_base = RENDERER_VULKAN_RTX_LIGHT_HEADER_WORDS +

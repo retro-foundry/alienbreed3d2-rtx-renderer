@@ -25,6 +25,7 @@ layout(set = 0, binding = 15, std430) readonly buffer EmissiveLights {
 struct EmissiveLight {
     vec3 positions[3];
     vec3 radiance;
+    float source_change;
 };
 
 struct EmissiveLightSample {
@@ -33,6 +34,7 @@ struct EmissiveLightSample {
     vec3 weighted_radiance;
     float distance_to_light;
     float pdfw;
+    float source_change;
     uint light_index;
 };
 
@@ -45,6 +47,7 @@ EmissiveLight get_emissive_light(uint index)
     light.positions[1] = light_data[base + 1u].xyz;
     light.positions[2] = light_data[base + 2u].xyz;
     light.radiance = light_data[base + 3u].xyz;
+    light.source_change = light_data[base + 3u].w;
     return light;
 }
 
@@ -94,6 +97,7 @@ bool sample_emissive_light(vec3 position, vec3 normal, uint zone_index,
     light_sample.weighted_radiance = vec3(0.0);
     light_sample.distance_to_light = 0.0;
     light_sample.pdfw = 0.0;
+    light_sample.source_change = 0.0;
     light_sample.light_index = 0xffffffffu;
     if (light_control.x == 0u || light_control.y == 0u) return false;
     list_index = zone_index < light_control.w ?
@@ -113,11 +117,13 @@ bool sample_emissive_light(vec3 position, vec3 normal, uint zone_index,
          entry += stride) {
         uint light_index = get_emissive_list_light(entry);
         EmissiveLight candidate = get_emissive_light(light_index);
+        float emission_mass = max(
+            luminance(candidate.radiance), candidate.source_change);
         float mass = triangle_solid_angle_mass(
             candidate.positions[0], candidate.positions[1],
             candidate.positions[2], position, normal, view_direction,
             phong_exponent, phong_scale, phong_weight) *
-            max(luminance(candidate.radiance), 0.0);
+            emission_mass;
 
         candidate_indices[candidate_count] = light_index;
         candidate_masses[candidate_count] = mass;
@@ -164,6 +170,7 @@ bool sample_emissive_light(vec3 position, vec3 normal, uint zone_index,
         light_sample.distance_to_light = distance_to_light;
         light_sample.pdfw = total_pdf;
         light_sample.light_index = selected_light;
+        light_sample.source_change = light.source_change;
         light_sample.weighted_radiance = light.radiance * sqrt(light_cosine) /
             total_pdf;
     }

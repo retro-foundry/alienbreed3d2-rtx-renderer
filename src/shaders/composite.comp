@@ -143,6 +143,8 @@ void main()
     } else {
         vec4 position_depth = imageLoad(g_position_depth, render_pixel);
         vec4 motion = imageLoad(g_motion, render_pixel);
+        float primary_emissive_change = clamp(fract(motion.w) * 2.0,
+                                               0.0, 1.0);
         uint debug_view = frame.temporal_control.z;
         vec4 current_sample = imageLoad(current_resolved, render_pixel);
         vec3 current_pq = current_sample.rgb;
@@ -229,6 +231,8 @@ void main()
                         dot(sample_delta, sample_delta), 0.0, 1.0);
                 float current_weight = clamp(
                     max(motion_weight, sample_weight) * 0.1, 0.0, 1.0);
+                current_weight = max(current_weight,
+                    clamp(primary_emissive_change * 31.0, 0.0, 1.0));
                 scene_radiance = q2rtx_pq_decode(mix(
                     history_pq, current_pq, current_weight));
             }

@@ -67,6 +67,7 @@ struct SurfacePayload {
     float ray_cone_distance;
     float secondary_gouraud_irradiance;
     float previous_secondary_gouraud_irradiance;
+    float emissive_source_change;
 };
 
 struct FrameState {

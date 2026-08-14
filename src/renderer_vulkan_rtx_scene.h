@@ -11,7 +11,7 @@ typedef struct {
     float position_x;
     float position_y;
     float position_z;
-    /* Authored Gouraud irradiance sampled only after a secondary ray hit. */
+    /* Authored Gouraud irradiance for secondary hits and emissive output. */
     float secondary_gouraud_irradiance;
     float texture_u;
     float texture_v;
@@ -21,7 +21,7 @@ typedef struct {
     float previous_position_x;
     float previous_position_y;
     float previous_position_z;
-    /* Prior presentation Gouraud value for secondary-light temporal antilag. */
+    /* Prior presentation Gouraud value for authored-light temporal antilag. */
     float previous_secondary_gouraud_irradiance;
 } RendererVulkanRtxVertex;
 

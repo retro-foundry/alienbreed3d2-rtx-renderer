@@ -45,7 +45,7 @@ layout(location = 1) rayPayloadEXT uint shadow_visible;
 
 vec3 sample_bounce_irradiance(vec3 position, vec3 normal, uint zone_index,
                               vec3 direction_to_previous,
-                              vec3 light_rng)
+                              vec3 light_rng, inout float source_change)
 {
     EmissiveLightSample light;
 
@@ -70,8 +70,10 @@ vec3 sample_bounce_irradiance(vec3 position, vec3 normal, uint zone_index,
                 shadow_origin, RAY_TMIN,
                 shadow_vector / max(shadow_distance, 1e-6),
                 shadow_distance - RAY_ENDPOINT_MARGIN, 1);
-            if (shadow_visible != 0u)
+            if (shadow_visible != 0u) {
+                source_change = max(source_change, light.source_change);
                 return light.weighted_radiance * cosine;
+            }
         }
     }
     return vec3(0.0);
@@ -85,7 +87,7 @@ vec3 surface_radiance(SurfacePayload surface, vec3 direction_to_previous,
     vec3 irradiance = sample_bounce_irradiance(
         surface.position, surface.normal,
         source_zone_from_flags(surface.primitive_flags),
-        direction_to_previous, light_rng);
+        direction_to_previous, light_rng, source_change);
 
     get_reflectivity(surface.albedo, surface.metalness,
                      diffuse_albedo, f0);
@@ -162,7 +164,7 @@ void main()
         blue_noise_float(blue_noise, pixel, frame.render_control.x,
                          frame.temporal_control.x, 11u)),
         normal_roughness.w, view, normal);
-    bool water = uint(round(motion.w)) == PRIMITIVE_WATER;
+    bool water = uint(floor(motion.w)) == PRIMITIVE_WATER;
     if (water) specular_direction = reflect(-view, normal);
     payload.hit = 0u;
     payload.ray_cone_width = primary_half_cone_angle;
@@ -228,7 +230,8 @@ void main()
     vec3 total_specular = clamp_output(
         existing_specular.rgb + reflected_specular);
     imageStore(specular_lighting, pixel,
-               vec4(total_specular, specular_source_change));
+               vec4(total_specular,
+                    max(existing_specular.a, specular_source_change)));
     imageStore(indirect_lighting, pixel,
                vec4(indirect, indirect_source_change));
     atomicAdd(diagnostics.indirect_light_energy,

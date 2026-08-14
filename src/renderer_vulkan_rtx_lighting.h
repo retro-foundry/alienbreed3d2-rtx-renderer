@@ -11,11 +11,16 @@ float renderer_vulkan_rtx_world_secondary_irradiance(
 /* Vector-model compilation has already converted its source shade row to 0..1. */
 float renderer_vulkan_rtx_vector_secondary_irradiance(float source_light);
 
-/* Temporal current-frame weight for an authored secondary-light change. */
+/* Temporal current-frame weight for an authored-light change. */
 float renderer_vulkan_rtx_secondary_history_alpha(
     float history_length, float source_irradiance_change);
 
-/* CPU oracle for indirect.rgen's secondary-hit diffuse surface response. */
+/* CPU oracle for primary.rchit's authored emissive response. */
+void renderer_vulkan_rtx_authored_emissive_radiance(
+    const float emissive[3], float source_irradiance,
+    float out_radiance[3]);
+
+/* CPU oracle for indirect.rgen's secondary-hit surface response. */
 void renderer_vulkan_rtx_secondary_surface_radiance(
     const float albedo[3], const float traced_irradiance[3],
     float source_irradiance, const float emissive[3],

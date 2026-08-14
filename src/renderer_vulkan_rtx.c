@@ -73,6 +73,8 @@ typedef struct {
 struct RendererVulkanRtx {
     RendererVulkanContext context;
     RendererVulkanRtxScene scene;
+    /* Strict 1x emitter mesh retained solely for prior Gouraud values. */
+    RendererVulkanRtxCpuScene emissive_source_scene;
     RendererVulkanRtxMaterials materials;
     RendererVulkanRtxOverlay overlay;
     RendererVulkanRtxSprites sprites;
@@ -731,6 +733,7 @@ void renderer_vulkan_rtx_destroy(RendererVulkanRtx *renderer)
                 renderer->context.device, renderer->descriptor_set_layout, NULL);
         }
     }
+    renderer_vulkan_rtx_cpu_scene_destroy(&renderer->emissive_source_scene);
     renderer_vulkan_context_destroy(&renderer->context);
     free(renderer);
 }
@@ -797,8 +800,14 @@ static int renderer_vulkan_rtx_prepare_emissive_triangles(
      * presentation tessellation.  The strict world mesh preserves that same
      * invariant and prevents a 4x lighting mesh from creating 16x lights. */
     if (!renderer_vulkan_rtx_flatten_world(
-            frame, 1u, &source_scene, error, error_size) ||
-        !renderer_vulkan_rtx_lights_build(
+            frame, 1u, &source_scene, error, error_size)) {
+        return 0;
+    }
+    if (renderer->emissive_source_scene.vertices) {
+        (void)renderer_vulkan_rtx_cpu_scene_link_previous(
+            &source_scene, &renderer->emissive_source_scene);
+    }
+    if (!renderer_vulkan_rtx_lights_build(
             &source_scene, renderer->materials.factor_values,
             renderer->materials.emissive_info, lighting, &upload,
             error, error_size)) {
@@ -806,7 +815,6 @@ static int renderer_vulkan_rtx_prepare_emissive_triangles(
         renderer_vulkan_rtx_lights_release(&upload);
         return 0;
     }
-    renderer_vulkan_rtx_cpu_scene_destroy(&source_scene);
     upload_size = (VkDeviceSize)(upload.word_count * sizeof(*upload.words));
     if (renderer->emissive_triangles.size != upload_size) {
         renderer_vulkan_buffer_destroy(
@@ -817,6 +825,7 @@ static int renderer_vulkan_rtx_prepare_emissive_triangles(
                 VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
                     VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
                 &renderer->emissive_triangles, error, error_size)) {
+            renderer_vulkan_rtx_cpu_scene_destroy(&source_scene);
             renderer_vulkan_rtx_lights_release(&upload);
             return 0;
         }
@@ -824,9 +833,13 @@ static int renderer_vulkan_rtx_prepare_emissive_triangles(
     if (!renderer_vulkan_buffer_write(
             &renderer->context, &renderer->emissive_triangles,
             upload.words, (size_t)upload_size, error, error_size)) {
+        renderer_vulkan_rtx_cpu_scene_destroy(&source_scene);
         renderer_vulkan_rtx_lights_release(&upload);
         return 0;
     }
+    renderer_vulkan_rtx_cpu_scene_destroy(
+        &renderer->emissive_source_scene);
+    renderer->emissive_source_scene = source_scene;
     renderer_vulkan_rtx_lights_release(&upload);
     return 1;
 }

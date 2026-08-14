@@ -19,12 +19,13 @@ floor/palette data when configuring the material package. No AB3D2 game assets
 are stored here.
 
 The host's interpolated Amiga Gouraud field is carried as low-frequency
-irradiance for secondary ray hits only. Primary material visibility and direct
-lighting remain PBR/emissive driven; authored brightness is not multiplied
-directly into visible geometry. Current and prior presentation values travel
-with each secondary hit, so `newanims.s:brightanim`, flash, torch, and
-projectile changes relax only the affected indirect/reflection temporal
-history instead of being held behind a converged static-light history.
+irradiance for secondary ray hits. Primary non-emissive material response
+remains entirely PBR/emissive driven, while an emissive surface uses the same
+authored value to scale both its visible emission and its physical polygon-light
+radiance. Current and prior presentation values travel with the surface and
+emitter, so `newanims.s:brightanim`, flash, torch, and projectile changes relax
+the affected direct, indirect, reflection, and emissive temporal history
+instead of being held behind converged static-light history.
 
 Add this repository as a subdirectory and call `ab3d2_attach_rtx_renderer`:
 

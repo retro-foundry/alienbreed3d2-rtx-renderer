@@ -14,4 +14,5 @@ void main()
     payload.hit = 0u;
     payload.distance = gl_RayTmaxEXT;
     payload.emissive = vec3(0.0);
+    payload.emissive_source_change = 0.0;
 }

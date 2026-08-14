@@ -29,8 +29,9 @@ Each RTX presentation executes these ordered stages:
 3. A diffuse bounce plus GGX-VNDF reflection ray produces low-frequency
    indirect and specular channels. Every secondary surface performs the same
    PVST-constrained emissive next-event estimate; emissive hits remain visible
-   directly. The interpolated Amiga Gouraud field is evaluated only at these
-   secondary hits and contributes through that hit surface's diffuse BRDF.
+   directly. The interpolated Amiga Gouraud field contributes through a
+   secondary hit surface's diffuse BRDF and scales emissive radiance at both
+   primary and secondary hits.
    Water uses the same reflection/refraction path while retaining source
    geometry, animation, and scroll.
 4. Temporal reprojection and four edge-aware a-trous passes filter direct,
@@ -38,8 +39,8 @@ Each RTX presentation executes these ordered stages:
    depth and packed prior normals; direct filtering uses temporal luminance
    moments, while sparse indirect uses Q2RTX's deflicker and wider
    depth/normal-guided low-frequency weights. The exact current/prior Gouraud
-   values at a secondary hit supply local authored-light antilag to the
-   indirect/reflection histories only.
+   values at a secondary hit and emissive polygon supply local authored-light
+   antilag to the direct, indirect, reflection, and visible-emissive histories.
 5. PBR composition applies diffuse irradiance to albedo once and adds
    demodulated specular/emissive response. TAAU is followed by Q2RTX's
    log-luminance histogram and Reinhard auto-exposure, then depth-aware bitmap
@@ -52,7 +53,7 @@ feedback adjusts the internal extent between 50% and 100% toward
 `rtx_target_fps` (60 by default) while the output remains at desktop size.
 `rtx_debug_view` exposes every material and lighting channel plus variance.
 
-## Secondary-only Gouraud lighting contract
+## Secondary and emissive Gouraud lighting contract
 
 RTX world upload retains the completed-frame, tessellated
 `SceneVertex.source_light_level` field. It converts the Amiga 300-centred
@@ -63,28 +64,33 @@ World vector models retain the 0--1 Gouraud response already decoded from
 `objdrawhires.s:doapoly` and `gotlurvelyshading`.
 
 That scalar occupies the unused `SceneVertex.position.w` transport slot and is
-barycentrically interpolated into the ray payload. Primary visibility does not
-write it to any G-buffer, direct lighting cannot read it, and final composition
-has no authored-light input. It is consumed only by `indirect.rgen` after a
-diffuse, reflection, or refraction ray hits a surface. At that secondary hit it
-is treated as low-frequency irradiance and applied once through the hit
-surface's diffuse BRDF; it is not pre-multiplied into material albedo.
+barycentrically interpolated into the ray payload. At a diffuse, reflection, or
+refraction secondary hit it is treated as low-frequency irradiance and applied
+once through the hit surface's diffuse BRDF; it is not pre-multiplied into
+material albedo. Primary non-emissive albedo, direct BRDF response, roughness,
+and metalness cannot read it. On an emissive texel only, the scalar multiplies
+the emitted radiance, so an authored light animation is visible on its source
+surface without becoming a general primary ambient term.
 
 Emissive PBR polygons remain the only physical direct lights and retain traced
-visibility. The Gouraud field is not converted into analytic lights, does not
-cast an additional direct-light shadow, and is never normalized per frame.
-The authoritative 50 Hz light controls, completed-frame interpolation, and
-presentation tessellation therefore affect only returned secondary radiance.
-The AB3D2 sky remains a backdrop and does not illuminate the scene.
+visibility. Their radiance is multiplied by the triangle-average interpolated
+Gouraud scalar before Q2RTX light selection, so the same authored animation
+changes the illumination they emit. The Gouraud field is not converted into a
+second analytic light, does not cast an additional shadow, and is never
+normalized per frame. The authoritative 50 Hz light controls, completed-frame
+interpolation, and presentation tessellation therefore govern the secondary
+irradiance field and emissive output. The AB3D2 sky remains a backdrop and does
+not illuminate the scene.
 
 Each uploaded vertex retains the preceding presentation's Gouraud value in
 the otherwise unused W component of its previous-position record. Stable
 source-instance identities remain CPU-only and link that history without
-changing the shader vertex stride. A secondary hit interpolates both values;
-their difference raises only that sample's indirect or reflected current-frame
-temporal weight in the original 31-step wall shade scale. Animated authored
-light therefore responds over its interpolated source interval without a
-whole-frame history reset or any primary-surface ambient term.
+changing the shader vertex stride. Secondary hits and the strict 1x emitter
+mesh compare both values; their difference raises the affected direct,
+indirect, reflected, and visible-emissive current-frame temporal weights in the
+original 31-step wall shade scale. Animated authored light therefore responds
+over its interpolated source interval without a whole-frame history reset or
+any non-emissive primary-surface ambient term.
 
 ## Materials and scene data
 
@@ -145,9 +151,10 @@ depth-aware parity composition paths.
 
 Native tests cover settings, PBR sheet extraction/channel packing/factors,
 required-file metadata, tessellation endpoints/bounds/shared edges,
-secondary-only authored-light conversion and PBR composition, emissive
-clipping/source-PVST lists, animated current/prior secondary-field linkage and
-temporal response, and PBR channel composition. The hidden RTX smoke
+secondary authored-light conversion, primary-emissive isolation, and PBR
+composition; emissive clipping/source-PVST lists; animated current/prior
+surface and polygon-light linkage; temporal response; and PBR channel
+composition. The hidden RTX smoke
 runs all Levels A-P with freshly rebuilt Vulkan shaders and checks
 secondary-ray intersections, nonzero diffuse radiance from authored Gouraud
 secondary hits, plus delivered, occludable emissive direct-light radiance in a

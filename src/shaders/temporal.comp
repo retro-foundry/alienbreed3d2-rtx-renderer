@@ -56,13 +56,15 @@ void main()
         return;
     }
 
-    vec3 direct = imageLoad(current_direct, pixel).rgb;
+    vec4 direct_sample = imageLoad(current_direct, pixel);
+    vec3 direct = direct_sample.rgb;
     vec4 indirect_sample = imageLoad(current_indirect, pixel);
     vec4 specular_sample = imageLoad(current_specular, pixel);
     vec3 indirect = indirect_sample.rgb;
     vec3 specular = specular_sample.rgb;
     float indirect_source_change = clamp(indirect_sample.a, 0.0, 1.0);
     float specular_source_change = clamp(specular_sample.a, 0.0, 1.0);
+    float direct_source_change = clamp(direct_sample.a, 0.0, 1.0);
 
     /* Q2RTX asvgf_lf.comp:deflicker_image limits a sparse LF outlier to twice
      * the mean of its eight neighbours before the wider bilateral filter. */
@@ -194,6 +196,8 @@ void main()
         float alpha_direct = max(0.02, 1.0 / history_length);
         float alpha_indirect = max(0.01, 1.0 / history_length);
         /* A full wall shade-row change is 1/31 of the transported field. */
+        alpha_direct = max(alpha_direct,
+            clamp(direct_source_change * 31.0, 0.0, 1.0));
         alpha_indirect = max(alpha_indirect,
             clamp(indirect_source_change * 31.0, 0.0, 1.0));
         float alpha_moments = max(0.01, 1.0 / history_length);

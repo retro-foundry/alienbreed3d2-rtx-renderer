@@ -172,13 +172,17 @@ int main(void)
         const float albedo[3] = {0.25f, 0.5f, 1.0f};
         const float no_irradiance[3] = {0.0f, 0.0f, 0.0f};
         const float no_emissive[3] = {0.0f, 0.0f, 0.0f};
+        const float raw_emissive[3] = {2.0f, 1.0f, 0.5f};
         float secondary[3];
         float primary[3];
+        float primary_emissive[3];
 
         renderer_vulkan_rtx_secondary_surface_radiance(
             albedo, no_irradiance, 1.0f, no_emissive, secondary);
         renderer_vulkan_rtx_compose_channels(
             albedo, no_irradiance, no_irradiance, no_irradiance, primary);
+        renderer_vulkan_rtx_authored_emissive_radiance(
+            raw_emissive, 0.25f, primary_emissive);
         if (!nearly_equal(secondary[0],
                           0.25f / 3.14159265358979323846f) ||
             !nearly_equal(secondary[1],
@@ -187,9 +191,12 @@ int main(void)
                           1.0f / 3.14159265358979323846f) ||
             !nearly_equal(primary[0], 0.0f) ||
             !nearly_equal(primary[1], 0.0f) ||
-            !nearly_equal(primary[2], 0.0f)) {
+            !nearly_equal(primary[2], 0.0f) ||
+            !nearly_equal(primary_emissive[0], 0.5f) ||
+            !nearly_equal(primary_emissive[1], 0.25f) ||
+            !nearly_equal(primary_emissive[2], 0.125f)) {
             fprintf(stderr,
-                    "RTX Gouraud field escaped the secondary-hit response\n");
+                    "RTX Gouraud primary-emissive isolation is inconsistent\n");
             return 1;
         }
     }
@@ -222,15 +229,16 @@ int main(void)
         RendererVulkanRtxMaterialGpu materials[
             RENDERER_VULKAN_RTX_MATERIAL_LAYER_COUNT] = {0};
         RendererVulkanRtxVertex light_vertices[3] = {
-            {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 6u, 0u},
-            {1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 6u, 0u},
-            {0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 6u, 0u}
+            {0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 6u, 0u},
+            {1.0f, 0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 6u, 0u},
+            {0.0f, 1.0f, 0.0f, 1.0f, 0.0f, 1.0f, 6u, 0u}
         };
         RendererVulkanRtxCpuScene light_scene = {
             .vertices = light_vertices,
             .vertex_count = 3u
         };
         RendererVulkanRtxLightUpload upload = {0};
+        float full_light_radiance;
 
         emissive_pixels[(1u * 4u + 1u) * 4u] = 255u;
         emissive_pixels[(2u * 4u + 2u) * 4u] = 255u;
@@ -248,6 +256,10 @@ int main(void)
         infos[6] = info;
         materials[6].flags = RENDERER_VULKAN_RTX_MATERIAL_FLAG_LIGHT;
         materials[6].emissive_factor = 2.0f;
+        for (uint32_t vertex = 0u; vertex < 3u; ++vertex) {
+            light_vertices[vertex].previous_secondary_gouraud_irradiance =
+                1.0f;
+        }
         if (!renderer_vulkan_rtx_lights_build(
                 &light_scene, materials, infos, NULL, &upload,
                 error, sizeof(error)) ||
@@ -258,8 +270,41 @@ int main(void)
                 0.25f) ||
             !(packed_float(
                 &upload.words[RENDERER_VULKAN_RTX_LIGHT_HEADER_WORDS + 12u]) >
-              0.99f)) {
+              0.99f) ||
+            !nearly_equal(packed_float(
+                &upload.words[RENDERER_VULKAN_RTX_LIGHT_HEADER_WORDS + 15u]),
+                0.0f)) {
             fprintf(stderr, "RTX emissive polygon clipping/list failed: %s\n",
+                    error);
+            renderer_vulkan_rtx_lights_release(&upload);
+            return 1;
+        }
+        full_light_radiance = packed_float(
+            &upload.words[RENDERER_VULKAN_RTX_LIGHT_HEADER_WORDS + 12u]);
+        renderer_vulkan_rtx_lights_release(&upload);
+        for (uint32_t vertex = 0u; vertex < 3u; ++vertex) {
+            light_vertices[vertex].secondary_gouraud_irradiance = 0.25f;
+        }
+        if (!renderer_vulkan_rtx_lights_build(
+                &light_scene, materials, infos, NULL, &upload,
+                error, sizeof(error)) ||
+            !nearly_equal(packed_float(
+                &upload.words[RENDERER_VULKAN_RTX_LIGHT_HEADER_WORDS + 12u]),
+                full_light_radiance * 0.25f) ||
+            !nearly_equal(packed_float(
+                &upload.words[RENDERER_VULKAN_RTX_LIGHT_HEADER_WORDS + 15u]),
+                0.75f)) {
+            fprintf(stderr,
+                    "RTX animated Gouraud did not modulate polygon light "
+                    "(radiance=%f change=%f): %s\n",
+                    upload.words ? packed_float(
+                        &upload.words[
+                            RENDERER_VULKAN_RTX_LIGHT_HEADER_WORDS + 12u]) :
+                        -1.0f,
+                    upload.words ? packed_float(
+                        &upload.words[
+                            RENDERER_VULKAN_RTX_LIGHT_HEADER_WORDS + 15u]) :
+                        -1.0f,
                     error);
             renderer_vulkan_rtx_lights_release(&upload);
             return 1;
