@@ -60,20 +60,23 @@ feedback adjusts the internal extent between 50% and 100% toward
 
 RTX world upload retains the completed-frame, tessellated
 `SceneVertex.source_light_level` field. It converts the Amiga 300-centred
-palette-row coordinate to a bounded irradiance scalar with the original
-32-row wall and 31-row floor/ceiling ranges. It deliberately omits the
-camera-depth shade term: a secondary hit has no valid primary-camera depth.
-World vector models retain the 0--1 Gouraud response already decoded from
-`objdrawhires.s:doapoly` and `gotlurvelyshading`.
+palette-row coordinate to a bounded response with the original 32-row wall and
+31-row floor/ceiling ranges. It deliberately omits the camera-depth shade term:
+a secondary hit has no valid primary-camera depth. World vector models retain
+the 0--1 Gouraud response already decoded from `objdrawhires.s:doapoly` and
+`gotlurvelyshading`.
 
-That scalar occupies the unused `SceneVertex.position.w` transport slot and is
-barycentrically interpolated into the ray payload. At a diffuse, reflection, or
-refraction secondary hit it is treated as low-frequency irradiance and applied
-once through the hit surface's diffuse BRDF; it is not pre-multiplied into
-material albedo. Primary non-emissive albedo, direct BRDF response, roughness,
-and metalness cannot read it. On an emissive texel only, the scalar multiplies
-the emitted radiance, so an authored light animation is visible on its source
-surface without becoming a general primary ambient term.
+That response occupies the unused `SceneVertex.position.w` transport slot and
+is barycentrically interpolated into the ray payload. At a diffuse, reflection,
+or refraction secondary hit, each of the 31 wall (30 flat) shade intervals is
+converted with Q2RTX's default `pt_bsp_radiance_scale=0.001`, then applied once
+as low-frequency irradiance through the hit surface's diffuse BRDF; it is not
+pre-multiplied into material albedo. This fixed source-unit conversion prevents
+the normalized response from becoming full-strength ambient irradiance.
+Primary non-emissive albedo, direct BRDF response, roughness, and metalness
+cannot read it. On an emissive texel only, the unscaled normalized response
+multiplies the emitted radiance, so an authored light animation remains visible
+on its source surface without becoming a general primary ambient term.
 
 Emissive PBR polygons remain the only physical direct lights and retain traced
 visibility. Their radiance is multiplied by the triangle-average interpolated

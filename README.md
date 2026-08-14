@@ -18,14 +18,17 @@ interfaces. It also supplies paths to its PBR sheets, bitmap fonts, and original
 floor/palette data when configuring the material package. No AB3D2 game assets
 are stored here.
 
-The host's interpolated Amiga Gouraud field is carried as low-frequency
-irradiance for secondary ray hits. Primary non-emissive material response
-remains entirely PBR/emissive driven, while an emissive surface uses the same
-authored value to scale both its visible emission and its physical polygon-light
-radiance. Current and prior presentation values travel with the surface and
-emitter, so `newanims.s:brightanim`, flash, torch, and projectile changes relax
-the affected direct, indirect, reflection, and emissive temporal history
-instead of being held behind converged static-light history.
+The host's interpolated Amiga Gouraud field is carried as a normalized source
+response. Secondary hits convert each of its 31 wall (30 flat) shade intervals
+with Q2RTX's fixed `0.001` BSP-radiance scale before applying it as
+low-frequency irradiance. This prevents a normalized control value from being
+misread as full scene-linear irradiance. Primary non-emissive material response
+remains entirely PBR/emissive driven, while an emissive surface uses the
+unscaled normalized response to animate both its visible emission and physical
+polygon-light radiance. Current and prior presentation values travel with the
+surface and emitter, so `newanims.s:brightanim`, flash, torch, and projectile
+changes relax the affected direct, indirect, reflection, and emissive temporal
+history instead of being held behind converged static-light history.
 
 Add this repository as a subdirectory and call `ab3d2_attach_rtx_renderer`:
 

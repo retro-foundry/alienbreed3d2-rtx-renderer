@@ -96,15 +96,16 @@ vec3 surface_radiance(SurfacePayload surface, vec3 direction_to_previous,
      * contributes as low-frequency irradiance at the secondary hit and is
      * never written to, or applied by, the primary G-buffer.
      */
-    vec3 source_radiance = diffuse_albedo *
-        surface.secondary_gouraud_irradiance / M_PI;
+    float source_irradiance = authored_secondary_irradiance(
+        surface.secondary_gouraud_irradiance, surface.primitive_flags);
+    vec3 source_radiance = diffuse_albedo * source_irradiance / M_PI;
     source_change = max(source_change, abs(
         surface.secondary_gouraud_irradiance -
         surface.previous_secondary_gouraud_irradiance));
     atomicAdd(diagnostics.source_gouraud_energy,
         uint(clamp(ceil(luminance(source_radiance) * 256.0),
                    0.0, 4096.0)));
-    irradiance += vec3(surface.secondary_gouraud_irradiance);
+    irradiance += vec3(source_irradiance);
     return surface.emissive + diffuse_albedo * irradiance / M_PI;
 }
 

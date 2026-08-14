@@ -1,6 +1,7 @@
 #include "renderer_vulkan_rtx_lighting.h"
 
 #define AB3D2_RTX_PI 3.14159265358979323846f
+#define AB3D2_RTX_Q2_BSP_RADIANCE_SCALE 0.001f
 
 static float renderer_vulkan_rtx_clamp_unit(float value)
 {
@@ -24,6 +25,15 @@ float renderer_vulkan_rtx_world_secondary_irradiance(
 float renderer_vulkan_rtx_vector_secondary_irradiance(float source_light)
 {
     return renderer_vulkan_rtx_clamp_unit(source_light);
+}
+
+float renderer_vulkan_rtx_authored_secondary_irradiance(
+    float source_response, int wall_or_vector)
+{
+    const float source_intervals = wall_or_vector ? 31.0f : 30.0f;
+
+    return renderer_vulkan_rtx_clamp_unit(source_response) *
+        source_intervals * AB3D2_RTX_Q2_BSP_RADIANCE_SCALE;
 }
 
 float renderer_vulkan_rtx_secondary_history_alpha(
@@ -55,10 +65,13 @@ void renderer_vulkan_rtx_authored_emissive_radiance(
 
 void renderer_vulkan_rtx_secondary_surface_radiance(
     const float albedo[3], const float traced_irradiance[3],
-    float source_irradiance, const float emissive[3],
+    float source_response, int wall_or_vector, const float emissive[3],
     float out_radiance[3])
 {
-    float source = renderer_vulkan_rtx_clamp_unit(source_irradiance);
+    float source = renderer_vulkan_rtx_clamp_unit(source_response);
+    float source_irradiance =
+        renderer_vulkan_rtx_authored_secondary_irradiance(
+            source_response, wall_or_vector);
     float authored_emissive[3];
 
     renderer_vulkan_rtx_authored_emissive_radiance(
@@ -67,7 +80,8 @@ void renderer_vulkan_rtx_secondary_surface_radiance(
     for (unsigned component = 0u; component < 3u; ++component) {
         out_radiance[component] = authored_emissive[component] +
             albedo[component] *
-                (traced_irradiance[component] + source) / AB3D2_RTX_PI;
+                (traced_irradiance[component] + source_irradiance) /
+                    AB3D2_RTX_PI;
     }
 }
 

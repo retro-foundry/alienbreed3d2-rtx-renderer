@@ -157,6 +157,10 @@ int main(void)
                           -0.25f), 0.0f) ||
         !nearly_equal(renderer_vulkan_rtx_vector_secondary_irradiance(
                           1.25f), 1.0f) ||
+        !nearly_equal(renderer_vulkan_rtx_authored_secondary_irradiance(
+                          1.0f, 1), 0.031f) ||
+        !nearly_equal(renderer_vulkan_rtx_authored_secondary_irradiance(
+                          0.5f, 0), 0.015f) ||
         !nearly_equal(renderer_vulkan_rtx_secondary_history_alpha(
                           256.0f, 0.0f), 0.01f) ||
         !nearly_equal(renderer_vulkan_rtx_secondary_history_alpha(
@@ -178,17 +182,20 @@ int main(void)
         float primary_emissive[3];
 
         renderer_vulkan_rtx_secondary_surface_radiance(
-            albedo, no_irradiance, 1.0f, no_emissive, secondary);
+            albedo, no_irradiance, 1.0f, 1, no_emissive, secondary);
         renderer_vulkan_rtx_compose_channels(
             albedo, no_irradiance, no_irradiance, no_irradiance, primary);
         renderer_vulkan_rtx_authored_emissive_radiance(
             raw_emissive, 0.25f, primary_emissive);
         if (!nearly_equal(secondary[0],
-                          0.25f / 3.14159265358979323846f) ||
+                          0.25f * 0.031f /
+                              3.14159265358979323846f) ||
             !nearly_equal(secondary[1],
-                          0.5f / 3.14159265358979323846f) ||
+                          0.5f * 0.031f /
+                              3.14159265358979323846f) ||
             !nearly_equal(secondary[2],
-                          1.0f / 3.14159265358979323846f) ||
+                          1.0f * 0.031f /
+                              3.14159265358979323846f) ||
             !nearly_equal(primary[0], 0.0f) ||
             !nearly_equal(primary[1], 0.0f) ||
             !nearly_equal(primary[2], 0.0f) ||

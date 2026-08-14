@@ -33,7 +33,10 @@ f2526e9a165949f66e91e82f0d63aa7bb2567b4d.
 #define VERTEX_FLAG_ADDITIVE 0x40000000u
 #define VERTEX_ZONE_SHIFT 8u
 #define VERTEX_ZONE_MASK 0x0001ff00u
+#define VERTEX_PRIMITIVE_MASK 0x000000ffu
+#define PRIMITIVE_WALL 0u
 #define PRIMITIVE_WATER 3u
+#define Q2_BSP_RADIANCE_SCALE 0.001
 
 struct SceneVertex {
     vec4 position;
@@ -93,6 +96,21 @@ uint source_zone_from_flags(uint flags)
 {
     uint encoded = (flags & VERTEX_ZONE_MASK) >> VERTEX_ZONE_SHIFT;
     return encoded > 0u ? encoded - 1u : 0xffffffffu;
+}
+
+/* Q2RTX main.c:pt_bsp_radiance_scale converts each authored source unit to
+ * 0.001 scene-linear radiance. AB3D2 walls/vector models have 31 shade
+ * intervals; Gouraud flats have 30. Keep the stored response normalized for
+ * emissive animation, and calibrate it only when it becomes bounce light. */
+float authored_secondary_irradiance(float source_response, uint flags)
+{
+    bool wall_or_vector =
+        (flags & VERTEX_FLAG_VECTOR_MODEL) != 0u ||
+        (flags & VERTEX_PRIMITIVE_MASK) == PRIMITIVE_WALL;
+    float source_intervals = wall_or_vector ? 31.0 : 30.0;
+
+    return clamp(source_response, 0.0, 1.0) * source_intervals *
+        Q2_BSP_RADIANCE_SCALE;
 }
 
 float square(float value)

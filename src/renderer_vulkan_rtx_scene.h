@@ -11,7 +11,7 @@ typedef struct {
     float position_x;
     float position_y;
     float position_z;
-    /* Authored Gouraud irradiance for secondary hits and emissive output. */
+    /* Normalized authored response; calibrated only when used as irradiance. */
     float secondary_gouraud_irradiance;
     float texture_u;
     float texture_v;
