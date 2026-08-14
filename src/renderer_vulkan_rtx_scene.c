@@ -622,6 +622,49 @@ int renderer_vulkan_rtx_scene_build(RendererVulkanContext *context,
                     VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
                     0u, 1u, &memory_barrier, 0u, NULL, 0u, NULL);
             }
+            /* Refitting a bottom-level structure moves its bounds, and the
+             * top level caches the bounds of everything it references from
+             * when it was built. Vulkan therefore requires the top level to
+             * be rebuilt or updated whenever a structure below it is.
+             * Leaving it stale let rays miss geometry that had moved outside
+             * the cached bounds: a door that slid shut kept the bounds it had
+             * when open, so shadow rays passed straight through it and its
+             * room stayed lit, and primary rays missed it too. The top level
+             * is built without ALLOW_UPDATE so it cannot be refitted, but it
+             * holds only the two part instances, which makes a rebuild
+             * cheap. The barrier also orders the shared scratch buffer
+             * between the bottom-level builds above and this one. */
+            memory_barrier.srcAccessMask =
+                VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
+            memory_barrier.dstAccessMask =
+                VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR |
+                VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
+            vkCmdPipelineBarrier(
+                context->build_command_buffer,
+                VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+                VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+                0u, 1u, &memory_barrier, 0u, NULL, 0u, NULL);
+            instance_data.arrayOfPointers = VK_FALSE;
+            instance_data.data.deviceAddress = scene->instances.address;
+            top_geometry.geometryType = VK_GEOMETRY_TYPE_INSTANCES_KHR;
+            top_geometry.geometry.instances = instance_data;
+            top_build.type = VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;
+            top_build.flags =
+                VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
+            top_build.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
+            top_build.geometryCount = 1u;
+            top_build.pGeometries = &top_geometry;
+            top_build.dstAccelerationStructure = scene->top_level.handle;
+            top_build.scratchData.deviceAddress = scene->scratch.address;
+            top_range.primitiveCount = PART_COUNT;
+            {
+                const VkAccelerationStructureBuildRangeInfoKHR
+                    *top_range_pointer = &top_range;
+
+                vkCmdBuildAccelerationStructuresKHR(
+                    context->build_command_buffer, 1u, &top_build,
+                    &top_range_pointer);
+            }
             if (!renderer_vulkan_submit_build_commands(
                     context, error, error_size)) {
                 goto fail_next;
