@@ -16,6 +16,11 @@ Upstream commit f2526e9a165949f66e91e82f0d63aa7bb2567b4d.
 #ifndef AB3D2_Q2RTX_LIGHTS_GLSL
 #define AB3D2_Q2RTX_LIGHTS_GLSL
 
+/* Candidates evaluated per light sample. Tuning dial: 8 is Q2RTX's
+ * MAX_BRUTEFORCE_SAMPLING, 16 halves the partition multiplier described on
+ * sample_emissive_light below, 32 quarters it for four times the mass work. */
+#define LIGHT_CANDIDATE_COUNT 16u
+
 layout(set = 0, binding = 15, std430) readonly buffer EmissiveLights {
     /* light count, list count, list-index count, source-PVS list count */
     uvec4 light_control;
@@ -73,15 +78,30 @@ uint get_emissive_list_light(uint list_entry)
 
 /* Q2RTX light_lists.h evaluates at most eight polygon candidates from the
  * current BSP/PVS list, partitioning longer lists without bias. AB3D2's
- * authored ZoneT PVST rows are the corresponding visibility authority. */
+ * authored ZoneT PVST rows are the corresponding visibility authority.
+ *
+ * Eight is right for Quake, whose PVS clusters usually hold that many lights,
+ * leaving a single partition. AB3D2's zones are far coarser - Level A averages
+ * 133 emitters per zone and peaks at 510 - so eight candidates left 17 to 64
+ * partitions, and the 1/partitions term in the selection probability scales
+ * the chosen light up by that factor. The estimator stays unbiased, but any
+ * one pixel renders its light several times too bright while its neighbours
+ * sample other partitions and see nothing, which reads as noise in shadowed
+ * areas. Sixteen halves that multiplier for twice the candidate mass work and
+ * no extra rays. Raising it further has diminishing returns against real cost:
+ * the principled fix is Q2RTX's pt_light_stats, which reshapes the CDF from
+ * shadow hit/miss history so the candidates that are evaluated are the ones
+ * that actually contribute - that needs stable per-light identity across
+ * frames, which upstream maintains through light_counts_history and this port
+ * does not yet have. */
 bool sample_emissive_light(vec3 position, vec3 normal, uint zone_index,
                            vec3 view_direction, float phong_exponent,
                            float phong_scale, float phong_weight, vec3 rng,
                            out EmissiveLightSample light_sample)
 {
-    const uint maximum_candidates = 8u;
-    float candidate_masses[8];
-    uint candidate_indices[8];
+    const uint maximum_candidates = LIGHT_CANDIDATE_COUNT;
+    float candidate_masses[LIGHT_CANDIDATE_COUNT];
+    uint candidate_indices[LIGHT_CANDIDATE_COUNT];
     uint list_index;
     uint list_start;
     uint list_end;
